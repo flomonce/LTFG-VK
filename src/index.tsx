@@ -29,7 +29,13 @@ type GameState = {
   error?: string;
 };
 
-type Comp = { found: boolean; version?: string | null; path?: string | null };
+type Comp = {
+  found: boolean;
+  version?: string | null;
+  /** "binary" = 从二进制里读到的真实版本；"inferred" = 按同包推出的，不是确认过的 */
+  version_source?: string | null;
+  path?: string | null;
+};
 type Status = { ok: boolean; error?: string; lossless?: Comp; layer?: Comp; ui?: Comp; hints?: string[] };
 type ListRet = { ok: boolean; games?: GameItem[]; default?: GameCfg; error?: string };
 
@@ -441,6 +447,9 @@ function EditSection({ onChanged }: { onChanged: () => void }) {
 function DepsSection() {
   const [status, setStatus] = useState<Status | null>(null);
   const [busy, setBusy] = useState(false);
+  /* 安装是慢操作又可能被版本下限拦下来，结果必须留在面板上，不能只丢进后端日志 */
+  const [instLog, setInstLog] = useState<string[]>([]);
+  const [instErr, setInstErr] = useState<string | null>(null);
 
   const refresh = () =>
     getStatus()
@@ -453,24 +462,32 @@ function DepsSection() {
 
   const install = async () => {
     setBusy(true);
+    setInstErr(null);
+    setInstLog([]);
     try {
-      await installLsfg();
-      await refresh();
-    } catch {
-      /* 结果由 get_status 反映 */
+      const r = await installLsfg();
+      setInstLog(r?.log || []);
+      if (!r?.ok) setInstErr(r?.error || "未知错误（详情见插件日志）");
+    } catch (e: any) {
+      setInstErr(String(e?.message || e));
     } finally {
+      await refresh();
       setBusy(false);
     }
   };
 
   const chip = (name: string, comp?: Comp) => {
     const ok = !!comp?.found;
+    // 推断出来的版本不给绿勾待遇：显示成琥珀色 + 「（推断）」，免得把推测当确认
+    const inferred = ok && comp?.version_source === "inferred";
     return (
-      <span key={name} style={{ marginRight: 10, color: ok ? GREEN : RED }}>
+      <span key={name} style={{ marginRight: 10, color: ok ? (inferred ? AMBER : GREEN) : RED }}>
         {name}
         {ok && comp?.version ? (
           <span style={{ color: DIM }}> {String(comp.version).replace("Steam build ", "b")}</span>
         ) : null}
+        {inferred ? <span style={{ color: DIM }}>（推断）</span> : null}
+        {ok && !comp?.version ? <span style={{ color: DIM }}> 版本未知</span> : null}
         {ok ? " ✓" : " ✗"}
       </span>
     );
@@ -502,6 +519,27 @@ function DepsSection() {
           {busy ? "安装中…" : "安装 / 修复 lsfg-vk"}
         </ButtonItem>
       </PanelSectionRow>
+
+      {instErr || instLog.length > 0 ? (
+        <PanelSectionRow>
+          <Field childrenLayout="below">
+            <div
+              style={{
+                fontSize: "0.7em",
+                lineHeight: 1.35,
+                maxHeight: 170,
+                overflowY: "auto",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+                color: instErr ? RED : DIM,
+              }}
+            >
+              {instErr ? `安装失败：${instErr}\n` : null}
+              {instLog.join("\n")}
+            </div>
+          </Field>
+        </PanelSectionRow>
+      ) : null}
 
       <PanelSectionRow>
         <ButtonItem layout="below" onClick={refresh} disabled={busy}>
