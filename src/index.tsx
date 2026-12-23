@@ -167,7 +167,7 @@ function CfgRows({ cfg, onPatch, disabled }: { cfg: GameCfg; onPatch: (p: Partia
           label="锁帧"
           value={cfg.lock_fps}
           min={0}
-          max={120}
+          max={240}
           step={1}
           showValue
           disabled={disabled}
@@ -209,6 +209,8 @@ function EditSection({ onChanged }: { onChanged: () => void }) {
   const [err, setErr] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const timer = useRef<any>(null);
+  /* 待写盘的增量：拖动期间只在这里累积，停了才合并发一次（后端是合并更新，发增量安全） */
+  const pending = useRef<{ target: string; patch: Partial<GameCfg> } | null>(null);
 
   useEffect(() => {
     getLauncher()
@@ -285,21 +287,33 @@ function EditSection({ onChanged }: { onChanged: () => void }) {
 
   const save = (patch: Partial<GameCfg>) => {
     const isRunGame = !!runKey && target === runKey;
+
+    /* 拖动时 onChange 每帧都来，直接落盘等于每帧重写 lsfg.toml，层会不停 reload（游戏中掉帧）。
+       这里把增量攒进 pending，同一个目标下合并，停了 700ms 才真正写一次。 */
+    const key = target;
+    const prevPatch = pending.current && pending.current.target === key ? pending.current.patch : {};
+    pending.current = { target: key, patch: { ...prevPatch, ...patch } };
+
     const run = () => {
-      if (target === "default") {
-        setDefaultConfig(patch)
+      const p = pending.current;
+      if (!p) return;
+      pending.current = null;
+      const k = p.target;
+      const merged = p.patch;
+      if (k === "default") {
+        setDefaultConfig(merged)
           .then((r) => {
             if (r?.ok && r.config) setDefaultCfg(r.config);
             onChanged();
           })
           .catch((e: any) => setErr(String(e?.message || e)));
       } else {
-        const known = games.find((g) => String(g.appid) === target);
-        const name = isRunGame ? gameName : known?.name || `appid ${target}`;
-        setGameConfig(Number(target), patch, name)
+        const known = games.find((g) => String(g.appid) === k);
+        const name = k === runKey ? gameName : known?.name || `appid ${k}`;
+        setGameConfig(Number(k), merged, name)
           .then((r) => {
             if (r?.ok) {
-              setExplicit(!!r.explicit);
+              if (k === runKey) setExplicit(!!r.explicit);
               if (r.default) setDefaultCfg(r.default);
               loadConfigs();
               onChanged();
@@ -320,7 +334,7 @@ function EditSection({ onChanged }: { onChanged: () => void }) {
     }
 
     if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(run, 220);
+    timer.current = setTimeout(run, 700);
   };
 
   /* 把当前游戏从默认里摘出来：以现在生效的默认值为底建一份独立配置 */
@@ -427,6 +441,9 @@ function EditSection({ onChanged }: { onChanged: () => void }) {
           disabled={target === "default"}
           onClick={() => {
             if (target === "default") return;
+            // 先掐掉还没落盘的增量，否则删完 700ms 后那份配置又被写回来
+            if (timer.current) clearTimeout(timer.current);
+            pending.current = null;
             deleteGameConfig(Number(target))
               .then(() => {
                 const wasRunGame = !!runKey && target === runKey;
