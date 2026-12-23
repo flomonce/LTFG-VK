@@ -5,7 +5,7 @@
 Decky 插件后端，负责：
 1. 检测插帧链路上各组件的安装状态与版本（小黄鸭 / lsfg-vk 层 / lsfg-vk 面板 UI）
 2. 从官方构建站 builds.lsfg-vk.dev 安装/修复 lsfg-vk（层 + CLI + UI 同一个包）
-3. 管理每游戏配置（default 兜底）、生成启动器 lsfg-run、按配置写层 profile / MangoHud 配置
+3. 管理每游戏配置（default 兜底）、生成启动器 lsfg-run、按配置写层 profile
 """
 
 import asyncio
@@ -49,8 +49,6 @@ MGR_DIR = getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", None) or os.path.join(
 # 0.x 时插件叫 LSFGManager，改名为 LTFG-VK 后把老设置目录整体搬过来
 LEGACY_SETTINGS_DIR = os.path.join(USER_HOME, "homebrew", "settings", "LSFGManager")
 GAMES_JSON = os.path.join(MGR_DIR, "games.json")
-# HUD 用 MangoHud 自己的配置文件，改文件即可热切换显示/隐藏（实测无需重启游戏）
-HUD_CONF = os.path.join(MGR_DIR, "mangohud.conf")
 # 层自己监听这个文件（inotify），改倍率/Flow 运行中立即生效；不碰用户的 ~/.config/lsfg-vk/conf.toml
 LAYER_CONF = os.path.join(MGR_DIR, "lsfg.toml")
 PROFILE_PREFIX = "lsfgm-"
@@ -60,19 +58,18 @@ RUNNER = os.path.join(BIN_DIR, "lsfg-run")
 
 RUNNER_SH = r'''#!/bin/sh
 # LTFG-VK 启动器：按 SteamAppId 读插件设置里的 games.json，
-# 游戏有自己的配置就用它，没有就走 default；然后注入 lsfg-vk / 锁帧 / HUD 环境变量。
+# 游戏有自己的配置就用它，没有就走 default；然后注入 lsfg-vk / 锁帧环境变量。
 # 启动项里只留这个文件本身，参数全在插件里。
 cfg="__LSFG_GAMES_JSON__"
-hudconf="__LSFG_HUD_CONF__"
 layerconf="__LSFG_LAYER_CONF__"
 appid="${SteamAppId:-${SteamGameId:-}}"
 if [ -f "$cfg" ]; then
   py=/usr/bin/python3
   [ -x "$py" ] || py=python3
   if command -v "$py" >/dev/null 2>&1; then
-    eval "$("$py" - "$cfg" "$appid" "$hudconf" "$layerconf" <<'PY'
-import json, sys
-cfgp, appid, hudconf, layerconf = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+    eval "$("$py" - "$cfg" "$appid" "$layerconf" <<'PY'
+import json, os, sys
+cfgp, appid, layerconf = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
     data = json.load(open(cfgp))
 except Exception:
@@ -83,27 +80,26 @@ if isinstance(data, dict) and ("games" in data or "default" in data):
 else:
     default = {}
     games = data if isinstance(data, dict) else {}
-g = games.get(str(appid))
-if not isinstance(g, dict) or not g:
-    g = default
+own = games.get(str(appid))
+g = own if isinstance(own, dict) and own else default
 if not isinstance(g, dict) or not g:
     sys.exit(0)
-# HUD：MangoHud 先加载、默认隐藏，面板按钮改配置文件随时拉起，不用重启游戏
-print("export MANGOHUD=1")
-print('export MANGOHUD_CONFIGFILE="%s"' % hudconf)
+key = str(appid) if isinstance(own, dict) and own else "default"
+
+# ---- lsfg-vk ----
 mult = int(g.get("multiplier") or 1)
 fps = int(g.get("lock_fps") or 0)
 # 倍率/Flow 通过插件自己的 profile 传（层会热载这个文件，运行中能改）
 # x1 = 层照常加载、只是 multiplier=1 不插帧（与 MAKO 的 x1 一致）；关掉插帧才彻底不加载
 if g.get("enabled"):
     print("export LSFGVK_CONFIG=\"%s\"" % layerconf)
-    key = str(appid) if str(appid) in games and games.get(str(appid)) else "default"
     print("export LSFGVK_PROFILE=\"lsfgm-%s\"" % key)
 else:
     print("export DISABLE_LSFGVK=1")
 if g.get("enabled") and fps > 0:
     print("export DXVK_FRAME_RATE=%d" % fps)
     print("export VKD3D_FRAME_RATE=%d" % fps)
+
 PY
 )"
   fi
@@ -457,9 +453,7 @@ def _chown_user(path):
 
 def _runner_body():
     return (
-        RUNNER_SH.replace("__LSFG_GAMES_JSON__", GAMES_JSON)
-        .replace("__LSFG_HUD_CONF__", HUD_CONF)
-        .replace("__LSFG_LAYER_CONF__", LAYER_CONF)
+        RUNNER_SH.replace("__LSFG_GAMES_JSON__", GAMES_JSON).replace("__LSFG_LAYER_CONF__", LAYER_CONF)
     )
 
 
@@ -493,7 +487,7 @@ def _migrate_legacy_settings():
         return
     try:
         os.makedirs(MGR_DIR, exist_ok=True)
-        for name in ("games.json", "mangohud.conf", "lsfg.toml"):
+        for name in ("games.json", "lsfg.toml"):
             src = os.path.join(LEGACY_SETTINGS_DIR, name)
             dst = os.path.join(MGR_DIR, name)
             if os.path.exists(src) and not os.path.exists(dst):
@@ -576,33 +570,6 @@ def _save_store(store):
     _write_layer_conf()
 
 
-HUD_CONF_KEYS = [
-    "no_display",
-    "fps",
-    "frametime",
-    "gpu_stats",
-    "cpu_stats",
-    "position=top-left",
-    "font_size=24",
-]
-
-
-def _write_hud_conf(visible):
-    """MangoHud 会热载这个文件，改 no_display 就能在游戏运行中拉起/收起 HUD"""
-    os.makedirs(MGR_DIR, exist_ok=True)
-    lines = []
-    for k in HUD_CONF_KEYS:
-        if k == "no_display":
-            lines.append("no_display=%d" % (0 if visible else 1))
-        else:
-            lines.append(k)
-    with open(HUD_CONF, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    _chown_user(HUD_CONF)
-    _chown_user(MGR_DIR)
-    return HUD_CONF
-
-
 def _layer_profile(name, cfg):
     mult = max(1, min(5, int(cfg.get("multiplier") or 1)))
     flow = min(1.0, max(0.25, float(cfg.get("flow") or 0.8)))
@@ -657,18 +624,6 @@ def _write_layer_conf(store=None):
     except Exception:
         logger.exception("write layer conf failed")
     return LAYER_CONF
-
-
-def _hud_visible():
-    try:
-        with open(HUD_CONF, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("no_display="):
-                    return line.split("=", 1)[1].strip() in ("0", "false", "False")
-    except Exception:
-        pass
-    return False
 
 
 # 下面这几个是纯同步、可能拖很久的活（子进程 healthcheck 最长 25s、下载最长 120s、
@@ -869,7 +824,6 @@ class Plugin:
                 "config": own or store["default"],
                 "explicit": own is not None,
                 "default": store["default"],
-                "hud": _hud_visible(),
             }
         except Exception as e:
             return {"ok": False, "error": str(e)}
@@ -933,18 +887,12 @@ class Plugin:
                 item = dict(val)
                 item["appid"] = key
                 items.append(item)
-            return {"ok": True, "games": items, "default": store["default"], "hud": _hud_visible()}
+            return {
+                "ok": True,
+                "games": items,
+                "default": store["default"],
+            }
         except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    @classmethod
-    async def set_hud(cls, visible: bool):
-        """手动拉起 / 收起 HUD：只改 MangoHud 配置文件，运行中的游戏立刻生效"""
-        try:
-            path = _write_hud_conf(bool(visible))
-            return {"ok": True, "visible": bool(visible), "path": path}
-        except Exception as e:
-            logger.exception("set_hud failed")
             return {"ok": False, "error": str(e)}
 
     @classmethod
