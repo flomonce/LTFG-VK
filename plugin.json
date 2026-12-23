@@ -1,0 +1,19 @@
+{
+  "name": "LTFG-VK",
+  "author": "flomonce",
+  "flags": [
+    "root"
+  ],
+  "api_version": 1,
+  "version": "1.0.0",
+  "publish": {
+    "tags": [
+      "framegen",
+      "lsfg-vk",
+      "ltfg-vk",
+      "steamos",
+      "bazzite"
+    ],
+    "description": "Lightweight Technology Frame Generation for Vulkan —— 在 Decky QAM 里管理 lsfg-vk 插帧：依赖检测安装、按游戏配置、倍率/Flow 运行中热切换、锁帧与 MangoHud HUD。"
+  }
+}
