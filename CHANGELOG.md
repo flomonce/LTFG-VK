@@ -1,0 +1,62 @@
+# 改动记录
+
+本文件记录 LTFG-VK 的对外改动。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号按语义化版本。
+
+## [1.0.1] - 2026-12-24
+
+代码审查后的第一轮修复。只动后端与安装脚本，前端 `src/` 与 `dist/` 未改，升级不需要重新构建。
+
+### 修复
+
+#### 1. 后端在 async 入口里跑同步阻塞活，开面板 / 安装时整个插件卡住
+
+- **现象**：打开 QAM 面板要等 1~25 秒才有内容；点「安装 / 修复 lsfg-vk」期间，面板里其他按钮（刷新、HUD 拉起/收起）完全没反应。
+- **原因**：`get_status` / `install_lsfg` / `get_launcher` 都声明成 `async def`，但函数体是纯同步的：`lsfg-vk-cli healthcheck` 子进程最长 25 秒、下载 release 最长 120 秒、每次读 UI 二进制 16MB。Decky 每个插件后端只有一个事件循环，同步调用会把该插件的所有 callable 一起堵死。
+- **改动**：同步逻辑抽成模块级 `_status_payload()` / `_install_payload()` / `_launcher_payload()`，三个入口改为 `await asyncio.to_thread(...)`；`_ui_version()` 增加 `(mtime_ns, size)` 缓存，安装成功后连同 health 缓存一起失效，不再每次开面板重读 16MB。
+- **验证**：桩环境把 `_health` 换成 sleep 1s 并在一次 `get_status` 里调用两次，总耗时 2.0s，期间独立 tick 任务执行 40 次（说明事件循环未被占用）。
+
+#### 2. `sudo ./install.sh` 会把插件装到 `/root/homebrew/plugins`
+
+- **现象**：按 README 执行 `sudo ./install.sh` 后，Decky 里没有出现插件。
+- **原因**：脚本用 `$HOME` 拼目标路径，而 `sudo` 默认把 `HOME` 重置为 `/root`，于是 `DEST=/root/homebrew/plugins/LTFG-VK`；复制和 `systemctl restart` 都成功，所以看起来“装好了”。
+- **改动**：目标用户改为 `SUDO_USER`（没有则取当前用户），再用 `getent passwd` 反查家目录；非 root 直接报错退出，查不到家目录时提示用 `DEST=` 显式指定；安装完成时打印目标路径与目标用户。
+- **验证**：`HOME=/root SUDO_USER=rog` 下解析为 `/home/rog/homebrew/plugins/LTFG-VK`；`bash -n` 通过；实际安装落在 `/home/rog/homebrew/plugins/`。
+
+#### 3. 以 root 解压 release 包时存在路径穿越与符号链接穿透
+
+- **现象**：无外部触发，属于潜在风险——插件以 root 身份从网络取 tar.xz 并解压到 `~/.local`。
+- **原因**：原 `_safe_members()` 用 `name.lstrip("./")` 做校验，但真正落盘用的是 `tf.extract(m, LOCAL_PREFIX)` 里的**原始** `m.name`。`./../../etc/x` 经 lstrip 变成 `etc/x` 通过校验，extract 仍按 `../..` 解析，可越界写；同时没有过滤 tar 里的 symlink / hardlink / 设备节点，可用“先放链接再穿透写”的方式写到任意路径。
+- **改动**：`_safe_members(tf, root)` 改为对**真正要写盘的路径**校验（`normpath` + `realpath`，必须落在 root 内），只接受普通文件；新增 `_extract_release()` 用 `extractfile` 逐项写字节，不再 `tf.extract(raw_name)`，`bin/*` 强制 0755，新建的中间目录一并 chown 给用户；下载临时目录用 `finally: shutil.rmtree` 清理；下载 URL 改用 `urljoin` 拼接。
+- **验证**：构造四种恶意包——`./../../PWNED`、`/tmp/PWNED_ABS`、指向 `/etc` 的 symlink 加穿透成员、指向 `/etc/shadow` 的 hardlink——全部被拒绝且未落盘；正常包（bin/lib/share 三项）解压正常，`lsfg-vk-cli` 权限 0755，目录属主已交还。
+
+### 已知问题 / 待办
+
+按优先级排列，均来自同一轮代码审查，尚未修改。
+
+- **P1** `get_launcher` 内部调用 `_write_layer_conf()`：打开面板就重写 `lsfg.toml`，触发层的 inotify 重载，游戏中可能掉帧。读写应分离，只有配置真的变化才写。
+- **P1** 安装结果日志被丢弃：前端 `install()` 忽略 `install_lsfg` 返回的 `log` / `error`，失败时用户只看到按钮从“安装中…”变回原样，没有原因。
+- **P1** UI 版本靠二进制里的字符串字面量猜（`Running lsfg-vk-ui version\0`），匹配失败时静默回退成层版本，面板仍显示 `UI x.y.z ✓`，状态可能失真。
+- **P2** `_health()` 把 healthcheck 输出里任何 `- ` 开头的行当作残留文件路径，输出格式一变就误报。
+- **P2** `_conf_summary()` 读的是 `~/.config/lsfg-vk/conf.toml`，与插件实际使用的 `lsfg.toml` 不是同一份，且前端不展示，属死代码 + 误导。
+- **P2** runner 无条件 `export MANGOHUD=1`：只要接管游戏就强制加载 MangoHud 层（`no_display=1` 只隐藏不卸载），应跟 HUD 开关或独立配置挂钩。
+- **P2** HUD 只有一份全局配置，但按钮渲染在“当前游戏”区块里，看起来像每游戏开关。
+- **P2** 锁帧上下限不一致：前端滑块 `max=120`，后端夹到 240；且 `DXVK_FRAME_RATE` 只对 DXVK/VKD3D 生效，锁的是基础帧不是插帧后输出帧，UI 文案未说明。
+- **P2** `HudSection` 的 `RegisterForAppDetails` 从不 `unregister`；拿不到启动项状态时按钮一直灰着且无提示。
+- **P3** `DEFAULT_CFG` 是 `enabled=True, multiplier=1`：新接管的游戏默认“层加载但不插帧”，容易误以为插帧失效。
+- **P3** `USER_HOME` 兜底写死 `/home/rog`，拿不到 `DECKY_USER_HOME` 时会指到开发机路径。
+- **P3** `open_ui()` 用 `basename(USER_HOME)` 当用户名、硬编码 `DISPLAY=:0`，Wayland 下起不来；且前端没有调用入口，是死代码。
+- **P3** `_norm_entry()` 遇到非数字脏值会抛异常，导致整份 `games.json` 读不出来、面板全挂。
+- **P3** 日志前缀仍是 `[lsfg-manager]`，与插件名不一致，排障时容易误判。
+- **P3** 仓库没有 CI / release / 卸载入口 / 版本回滚；`dist/` 不入库，`install.sh` 开箱即失败，必须先 `pnpm run build`。
+
+## [1.0.0] - 2026-12-23
+
+首个可用版本。
+
+- 依赖体检：小黄鸭（Lossless Scaling）、lsfg-vk 层、lsfg-vk UI 三项状态与版本
+- 一键安装 / 修复：从 `builds.lsfg-vk.dev` 安装层 + CLI + UI
+- 启动项只放一个令牌 `~/.local/bin/lsfg-run %command%`，参数全在面板
+- 每游戏配置 + `default` 兜底，可脱离默认、可删除回退
+- 倍率（x1–x5）/ Flow 通过插件生成的 `lsfg.toml` profile 热切换；x1 = 层加载但不插帧
+- 锁帧走 `DXVK_FRAME_RATE` / `VKD3D_FRAME_RATE`
+- MangoHud HUD 手动拉起 / 收起，靠配置文件热载
