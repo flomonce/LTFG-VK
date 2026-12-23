@@ -8,14 +8,17 @@ Decky 插件后端，负责：
 3. 管理每游戏配置（default 兜底）、生成启动器 lsfg-run、按配置写层 profile / MangoHud 配置
 """
 
+import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urljoin
 
 import decky  # type: ignore
 
@@ -107,6 +110,8 @@ exec "$@"
 logger = decky.logger
 
 _cache = {"t": 0.0, "health": None}
+# UI 版本也缓存：读一次二进制要 16MB，按 (mtime, size) 失效
+_ui_cache = {"key": None, "version": None}
 
 
 def _run(cmd, timeout=20, env=None):
@@ -187,10 +192,18 @@ def _ui_version():
     以前是离屏起一个 Qt 进程抓首行 'Running lsfg-vk-ui version x.y.z'，实测要挂住
     好几秒（Qt 起不来就等到超时），面板打开时就卡在这里。现在直接读二进制里紧跟在
     该字符串后面的版本字面量（'Running lsfg-vk-ui version \\0' + 'x.y.z\\0'），毫秒级。
+    读一次 16MB，所以结果按 (mtime, size) 缓存，别每次开面板都重读。
     """
     if not os.path.exists(UI):
         return None
-    fallback = _health().get("layer_version")
+    try:
+        st = os.stat(UI)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    if _ui_cache["key"] == key:
+        return _ui_cache["version"]
+    ver = None
     try:
         with open(UI, "rb") as f:
             blob = f.read(16 * 1024 * 1024)
@@ -198,11 +211,15 @@ def _ui_version():
             rb"Running lsfg-vk-ui version\s*\x00\s*([0-9][0-9A-Za-z.\-+]*)", blob
         )
         if m:
-            return m.group(1).decode("utf-8", "replace")
+            ver = m.group(1).decode("utf-8", "replace")
     except Exception as e:
         logger.warning("read ui version from binary failed: %s" % e)
     # 退路：UI 与层同包发布，版本一致
-    return fallback
+    if ver is None:
+        ver = _health().get("layer_version")
+    _ui_cache["key"] = key
+    _ui_cache["version"] = ver
+    return ver
 
 
 def _lossless_status():
@@ -318,14 +335,70 @@ def _latest_release():
     return {"file": m.group(1), "version": m.group(2)}
 
 
-def _safe_members(tf):
+def _safe_members(tf, root):
+    """逐个校验 tar 成员：只接受普通文件，且解析后的落点必须在 root 之内。
+
+    校验用的就是后面真正写盘的那个路径（不再先 lstrip 成另一个名字），
+    并且直接拒绝符号链接 / 硬链接 / 设备节点——否则先放一个指向 /etc 的链接、
+    再用后面的成员穿过它写，就能越界。
+    """
+    root = os.path.realpath(root)
     for m in tf.getmembers():
-        name = m.name.lstrip("./")
-        if not name:
+        raw = m.name or ""
+        if not raw or raw in (".", "./"):
             continue
-        if name.startswith("/") or ".." in name.split("/"):
-            raise RuntimeError("包里有可疑路径: %s" % m.name)
-        yield m, name
+        if m.isdir():
+            continue
+        if raw.startswith("/") or os.path.isabs(raw):
+            raise RuntimeError("包里有绝对路径: %s" % raw)
+        norm = os.path.normpath(raw)
+        if norm == ".." or norm.startswith(".." + os.sep):
+            raise RuntimeError("包里有越界路径: %s" % raw)
+        if not m.isfile():
+            raise RuntimeError("包里有非普通文件（链接/设备/FIFO）: %s" % raw)
+        target = os.path.realpath(os.path.join(root, norm))
+        if target != root and not target.startswith(root + os.sep):
+            raise RuntimeError("包里有越界路径: %s" % raw)
+        yield m, norm, target
+
+
+def _extract_release(tar_path, root, uid, gid):
+    """把 release 包安全解到 root：只写普通文件、逐项校验、新建的目录也交还给用户"""
+    os.makedirs(root, exist_ok=True)
+    written = []
+    made_dirs = []
+    with tarfile.open(tar_path, "r:xz") as tf:
+        for m, rel, target in _safe_members(tf, root):
+            parent = os.path.dirname(target)
+            missing = []
+            while parent and parent != root and not os.path.isdir(parent):
+                missing.append(parent)
+                parent = os.path.dirname(parent)
+            for p in reversed(missing):
+                os.mkdir(p)
+                made_dirs.append(p)
+
+            src = tf.extractfile(m)
+            if src is None:
+                continue
+            with src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            mode = 0o755 if rel.startswith("bin/") else ((m.mode & 0o777) or 0o644)
+            try:
+                os.chmod(target, mode)
+            except OSError:
+                pass
+            try:
+                os.chown(target, uid, gid)
+            except OSError:
+                pass
+            written.append(target)
+    for p in made_dirs:
+        try:
+            os.chown(p, uid, gid)
+        except OSError:
+            pass
+    return written
 
 
 def _chown_user(path):
@@ -531,6 +604,80 @@ def _hud_visible():
     return False
 
 
+# 下面这几个是纯同步、可能拖很久的活（子进程 healthcheck 最长 25s、下载最长 120s、
+# 读 16MB 二进制、写文件）。Decky 的插件后端是单事件循环，直接在 async 方法里跑会
+# 把整个插件卡住（安装期间连"刷新"都点不动），所以统一丢到线程里执行。
+
+def _status_payload():
+    health = _health()
+    return {
+        "ok": True,
+        "lossless": _lossless_status(),
+        "layer": _layer_status(),
+        "ui": _ui_status(),
+        "config": _conf_summary(),
+        "hints": health.get("hints", []),
+        "health_ok": health.get("ok", False),
+        "health_raw": (health.get("raw") or "")[-600:],
+    }
+
+
+def _launcher_payload():
+    _write_layer_conf()
+    path = _ensure_runner()
+    return {"ok": True, "path": path, "token": path}
+
+
+def _install_payload():
+    """下载官方最新 release 并解到 ~/.local（层 + CLI + UI 同一个包）"""
+    log = []
+    tmpdir = None
+    try:
+        rel = _latest_release()
+        url = urljoin(BUILD_INDEX, rel["file"])
+        log.append("目标包: %s（%s）" % (rel["file"], rel.get("version") or "未知版本"))
+
+        tmpdir = tempfile.mkdtemp(prefix="lsfg-install-")
+        tar_path = os.path.join(tmpdir, os.path.basename(rel["file"]))
+        log.append("下载中…")
+        req = urllib.request.Request(url, headers={"User-Agent": "lsfg-manager/0.1"})
+        with urllib.request.urlopen(req, timeout=120) as r, open(tar_path, "wb") as f:
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                f.write(chunk)
+        log.append("下载完成: %.1f KB" % (os.path.getsize(tar_path) / 1024.0))
+
+        st_home = os.stat(USER_HOME)
+        written = _extract_release(tar_path, LOCAL_PREFIX, st_home.st_uid, st_home.st_gid)
+        log.append("已解压 %d 项到 %s" % (len(written), LOCAL_PREFIX))
+
+        _cache["health"] = None
+        _cache["t"] = 0
+        _ui_cache["key"] = None
+        _ui_cache["version"] = None
+
+        st = _layer_status()
+        ui = _ui_status()
+        log.append(
+            "安装后检测: 层=%s UI=%s CLI=%s"
+            % (
+                st.get("version") or "?",
+                "已装 %s" % (ui.get("version") or "?") if ui.get("found") else "缺失",
+                st.get("cli_version") or "?",
+            )
+        )
+        return {"ok": True, "log": log, "version": rel.get("version"), "status": st, "ui": ui}
+    except Exception as e:
+        logger.exception("install_lsfg failed")
+        log.append("失败: %s" % e)
+        return {"ok": False, "log": log, "error": str(e)}
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 class Plugin:
     @classmethod
     async def _main(cls):
@@ -542,18 +689,9 @@ class Plugin:
 
     @classmethod
     async def get_status(cls):
+        # healthcheck 子进程 + 16MB 二进制读取都在里面，必须离开事件循环
         try:
-            health = _health()
-            return {
-                "ok": True,
-                "lossless": _lossless_status(),
-                "layer": _layer_status(),
-                "ui": _ui_status(),
-                "config": _conf_summary(),
-                "hints": health.get("hints", []),
-                "health_ok": health.get("ok", False),
-                "health_raw": (health.get("raw") or "")[-600:],
-            }
+            return await asyncio.to_thread(_status_payload)
         except Exception as e:
             logger.exception("get_status failed")
             return {"ok": False, "error": str(e)}
@@ -562,9 +700,7 @@ class Plugin:
     async def get_launcher(cls):
         """确保启动器存在，返回要写进启动项的字符串前缀"""
         try:
-            _write_layer_conf()
-            path = _ensure_runner()
-            return {"ok": True, "path": path, "token": path}
+            return await asyncio.to_thread(_launcher_payload)
         except Exception as e:
             logger.exception("ensure runner failed")
             return {"ok": False, "error": str(e), "path": None, "token": None}
@@ -661,62 +797,8 @@ class Plugin:
 
     @classmethod
     async def install_lsfg(cls):
-        """下载官方最新 release 并解到 ~/.local（层 + CLI + UI 同一个包）"""
-        log = []
-        try:
-            rel = _latest_release()
-            url = BUILD_INDEX + rel["file"]
-            log.append("目标包: %s（%s）" % (rel["file"], rel.get("version") or "未知版本"))
-
-            tmpdir = tempfile.mkdtemp(prefix="lsfg-install-")
-            tar_path = os.path.join(tmpdir, rel["file"])
-            log.append("下载中…")
-            req = urllib.request.Request(url, headers={"User-Agent": "lsfg-manager/0.1"})
-            with urllib.request.urlopen(req, timeout=120) as r, open(tar_path, "wb") as f:
-                while True:
-                    chunk = r.read(1 << 16)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-            log.append("下载完成: %.1f KB" % (os.path.getsize(tar_path) / 1024.0))
-
-            uid = os.stat(USER_HOME).st_uid
-            gid = os.stat(USER_HOME).st_gid
-            written = []
-            with tarfile.open(tar_path, "r:xz") as tf:
-                for m, name in _safe_members(tf):
-                    target = os.path.join(LOCAL_PREFIX, name)
-                    tf.extract(m, LOCAL_PREFIX)
-                    written.append(target)
-                    if name.startswith("bin/"):
-                        try:
-                            os.chmod(target, 0o755)
-                        except Exception:
-                            pass
-                    try:
-                        os.chown(target, uid, gid)
-                    except Exception:
-                        pass
-            log.append("已解压 %d 项到 %s" % (len(written), LOCAL_PREFIX))
-
-            _cache["health"] = None
-            _cache["t"] = 0
-
-            st = _layer_status()
-            ui = _ui_status()
-            log.append(
-                "安装后检测: 层=%s UI=%s CLI=%s"
-                % (
-                    st.get("version") or "?",
-                    "已装 %s" % (ui.get("version") or "?") if ui.get("found") else "缺失",
-                    st.get("cli_version") or "?",
-                )
-            )
-            return {"ok": True, "log": log, "version": rel.get("version"), "status": st, "ui": ui}
-        except Exception as e:
-            logger.exception("install_lsfg failed")
-            log.append("失败: %s" % e)
-            return {"ok": False, "log": log, "error": str(e)}
+        """下载官方最新 release 并解到 ~/.local；下载/解压都是同步阻塞活，丢线程"""
+        return await asyncio.to_thread(_install_payload)
 
     @classmethod
     async def open_ui(cls):
