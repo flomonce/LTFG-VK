@@ -1,749 +1,575 @@
-import { definePlugin, staticClasses } from "@decky/api";
-import { DropdownItem, Focusable, PanelSection, PanelSectionRow, SliderField, ToggleField } from "@decky/ui";
-import { call, toaster } from "@decky/api";
-import { findModuleByExport } from "@decky/ui";
-import { useEffect, useMemo, useState } from "react";
-import { FaGamepad } from "react-icons/fa";
-import type { ReactNode } from "react";
+import * as React from "react";
+import { useEffect, useRef, useState } from "react";
+import { callable } from "@decky/api";
+import {
+  PanelSection,
+  PanelSectionRow,
+  ButtonItem,
+  Field,
+  ToggleField,
+  SliderField,
+  Dropdown,
+  Focusable,
+  staticClasses,
+  definePlugin,
+  Router,
+} from "@decky/ui";
 
-const RUNNER_TOKEN = "~/.local/bin/lsfg-run %command%";
+/* ------------------------------------------------------------------- 接口 */
 
-/** 从 Steam 客户端拿「当前游戏」——和 MAKO 一样走 SteamClient.Apps.GetLaunchOptionsForApp */
-function useSteamAppId(): number | null {
-  const [appId, setAppId] = useState<number | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-
-    const read = () => {
-      try {
-        const sc = (window as any).SteamClient;
-        const fn = sc?.Apps?.GetLaunchOptionsForApp;
-        if (!fn) return;
-        const res = fn();
-        const id = Number(res?.unAppID ?? res?.appid ?? res?.nAppID);
-        if (alive && Number.isFinite(id) && id > 0) setAppId(id);
-      } catch (_e) {
-        /* 读不到就保持 null，面板照常能用 */
-      }
-    };
-
-    read();
-    const timer = window.setInterval(read, 3000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, []);
-
-  return appId;
-}
-
-/** Steam 的「应用名」——用于把 appid 变成人类看得懂的名字 */
-function useAppName(appId: number | null): string | null {
-  const [name, setName] = useState<string | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    setName(null);
-    if (!appId) return;
-    (async () => {
-      try {
-        const mod: any = findModuleByExport(
-          (e: any) => e?.GetAppNameForGameID || e?.GetAppName
-        );
-        if (!mod) return;
-        const fn = mod.GetAppNameForGameID || mod.GetAppName;
-        const res = fn.call(mod, appId);
-        const resolved = res && typeof res.then === "function" ? await res : res;
-        if (alive && typeof resolved === "string" && resolved.trim()) {
-          setName(resolved.trim());
-        }
-      } catch (_e) {
-        /* 取不到名字不影响功能 */
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [appId]);
-
-  return name;
-}
-
-/** 给启动项加 / 删 `~/.local/bin/lsfg-run %command%`（整行写，不动用户已有参数） */
-function useLaunchOptions(appId: number | null) {
-  const [enabled, setEnabled] = useState<boolean>(false);
-  const [busy, setBusy] = useState<boolean>(false);
-
-  const read = (id: number) => {
-    try {
-      const sc = (window as any).SteamClient;
-      const res = sc?.Apps?.GetLaunchOptionsForApp?.(id);
-      const opts = String(res?.strLaunchOptions ?? res ?? "");
-      setEnabled(opts.includes("lsfg-run"));
-    } catch (_e) {
-      setEnabled(false);
-    }
-  };
-
-  useEffect(() => {
-    if (appId) read(appId);
-  }, [appId]);
-
-  const toggle = async () => {
-    if (!appId || busy) return;
-    setBusy(true);
-    try {
-      const sc = (window as any).SteamClient;
-      const res = sc?.Apps?.GetLaunchOptionsForApp?.(appId);
-      const cur = String(res?.strLaunchOptions ?? res ?? "");
-      const lines = cur
-        .split("\n")
-        .map((s: string) => s.trim())
-        .filter((s: string) => s && !s.includes("lsfg-run"));
-      const setFn = sc?.Apps?.SetLaunchOptions;
-      if (!setFn) {
-        toaster.toast({ title: "LTFG-VK", body: "Steam 客户端接口不可用，无法修改启动项" });
-        return;
-      }
-      if (!enabled) lines.push(RUNNER_TOKEN);
-      const next = lines.join(" ").trim();
-      const r = setFn(appId, next);
-      if (r && typeof r.then === "function") await r;
-      setEnabled(!enabled);
-    } catch (e) {
-      toaster.toast({ title: "LTFG-VK", body: String(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return { enabled, busy, toggle };
-}
-
-interface LayerStatus {
-  found: boolean;
-  version?: string | null;
-  cli_version?: string | null;
-  detail?: string[];
-  issues?: string[];
-  min_version?: string;
-  outdated?: boolean;
-}
-
-interface LosslessStatus {
-  found: boolean;
-  version?: string | null;
-  path?: string | null;
-  detail?: string[];
-  requires_purchase?: boolean;
-}
-
-interface UiStatus {
-  found: boolean;
-  version?: string | null;
-  version_source?: "binary" | "inferred" | null;
-  detail?: string[];
-}
-
-interface ConfigSummary {
-  found: boolean;
-  profiles: number;
-  names: string[];
-}
-
-interface StatusPayload {
-  ok: boolean;
-  lossless?: LosslessStatus;
-  layer?: LayerStatus;
-  ui?: UiStatus;
-  config?: ConfigSummary;
-  hints?: string[];
-  health_ok?: boolean;
-  health_raw?: string;
-  error?: string;
-}
-
-interface GameConfig {
+type GameCfg = {
   enabled: boolean;
   multiplier: number;
   flow: number;
   lock_fps: number;
   name?: string;
+};
+type GameItem = GameCfg & { appid: string };
+
+type GameState = {
+  ok: boolean;
+  config?: GameCfg;
+  explicit?: boolean;
+  default?: GameCfg;
+  error?: string;
+};
+
+type Comp = {
+  found: boolean;
+  version?: string | null;
+  /** "binary" = 从二进制里读到的真实版本；"inferred" = 按同包推出的，不是确认过的 */
+  version_source?: string | null;
+  path?: string | null;
+};
+type Status = { ok: boolean; error?: string; lossless?: Comp; layer?: Comp; ui?: Comp; hints?: string[] };
+type ListRet = { ok: boolean; games?: GameItem[]; default?: GameCfg; error?: string };
+
+const getStatus = callable<[], Status>("get_status");
+const installLsfg = callable<[], { ok: boolean; log?: string[]; error?: string }>("install_lsfg");
+const getLauncher = callable<[], { ok: boolean; token?: string | null; error?: string }>("get_launcher");
+const getGameConfig = callable<[number], GameState>("get_game_config");
+const setGameConfig = callable<[number, Partial<GameCfg>, string], GameState>("set_game_config");
+const deleteGameConfig = callable<[number], GameState>("delete_game_config");
+const setDefaultConfig = callable<[Partial<GameCfg>], { ok: boolean; config?: GameCfg; error?: string }>(
+  "set_default_config",
+);
+const listGameConfigs = callable<[], ListRet>("list_game_configs");
+const GREEN = "#3ddc84";
+const RED = "#ff6b6b";
+const DIM = "#8b929a";
+const AMBER = "#f0b429";
+
+const FALLBACK: GameCfg = { enabled: true, multiplier: 1, flow: 0.8, lock_fps: 0 };
+
+/* 面板会因 Router 更新被重建，选中项必须记在组件外，否则每次都被重选回命中的那份 */
+let stickyFor = "";
+let stickyTarget: string | null = null;
+
+function steamApps(): any {
+  return (window as any).SteamClient?.Apps;
 }
 
-interface GameItem extends GameConfig {
-  appid: string;
+/* 启动项里只放我们自己的启动器（`~/.local/bin/lsfg-run %command%`），
+   倍率 / flow / 锁帧全在后端每游戏配置里，启动项只被"接管"一次就够。 */
+
+function stripToken(s: string, token: string): string {
+  const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return s
+    .replace(new RegExp(`(^|\\s)${esc}(?=\\s|$)`, "g"), "$1")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
 }
 
-const DEFAULT_CFG: GameConfig = { enabled: true, multiplier: 1, flow: 0.8, lock_fps: 0 };
-
-const statusIcon = (ok?: boolean) => (ok ? "\u2713" : "\u2717");
-
-function Dot({ ok, text }: { ok: boolean; text: string }) {
-  return (
-    <div style={{ display: "flex", gap: 6, alignItems: "baseline", fontSize: 12, lineHeight: "18px" }}>
-      <span style={{ color: ok ? "#59bf40" : "#d94126", flex: "0 0 auto" }}>{statusIcon(ok)}</span>
-      <span style={{ opacity: 0.9 }}>{text}</span>
-    </div>
-  );
+function hasToken(s: string, token: string): boolean {
+  const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|\\s)${esc}(?=\\s|$)`).test(s);
 }
 
-function StatusBlock() {
-  const [status, setStatus] = useState<StatusPayload | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [log, setLog] = useState<string[]>([]);
-  const [showRaw, setShowRaw] = useState(false);
-
-  const refresh = async () => {
-    setLoading(true);
-    try {
-      const res = await call<[], StatusPayload>("get_status");
-      setStatus(res);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    refresh();
-  }, []);
-
-  const doInstall = async () => {
-    setInstalling(true);
-    setLog(["开始安装…"]);
-    try {
-      // 后端会把下载 / 解压 / healthcheck 都丢线程，可能拖几十秒；前端必须把进度
-      // 和失败原因完整展示出来，不能让按钮“点下去没反应”
-      const res = await call<[], { ok: boolean; log?: string[]; error?: string; version?: string }>(
-        "install_lsfg"
-      );
-      const lines = res?.log || [];
-      setLog(lines.length ? lines : [res?.ok ? "完成" : "失败（无日志）"]);
-      if (res?.ok) {
-        toaster.toast({ title: "LTFG-VK", body: "lsfg-vk 安装完成" + (res.version ? "（" + res.version + "）" : "") });
-      } else {
-        toaster.toast({ title: "LTFG-VK", body: "安装失败：" + (res?.error || "见面板日志") });
-      }
-    } catch (e) {
-      setLog(["调用失败: " + String(e)]);
-      toaster.toast({ title: "LTFG-VK", body: "安装调用失败: " + String(e) });
-    } finally {
-      setInstalling(false);
-      refresh();
-    }
-  };
-
-  const lossless = status?.lossless;
-  const layer = status?.layer;
-  const ui = status?.ui;
-  const cfg = status?.config;
-  const hints = status?.hints || [];
-
-  return (
-    <PanelSection title="依赖与状态">
-      <PanelSectionRow>
-        <div style={{ fontSize: 11, opacity: 0.7 }}>
-          小黄鸭 {statusIcon(lossless?.found)} · lsfg-vk 层 {statusIcon(layer?.found)} · UI{" "}
-          {statusIcon(ui?.found)}
-          {loading ? " · 刷新中…" : ""}
-        </div>
-      </PanelSectionRow>
-
-      <PanelSectionRow>
-        <Dot
-          ok={!!lossless?.found}
-          text={
-            "Lossless Scaling" +
-            (lossless?.found ? "（" + (lossless.version || "版本未知") + "）" : "（未装，插帧必装，付费应用）")
-          }
-        />
-        <Dot
-          ok={!!layer?.found}
-          text={
-            "lsfg-vk 层 " +
-            (layer?.version || "版本未知") +
-            (layer?.min_version ? "（最低 " + layer.min_version + "）" : "")
-          }
-        />
-        <Dot
-          ok={!!ui?.found}
-          text={
-            "lsfg-vk UI " +
-            (ui?.version || "版本未知") +
-            (ui?.version_source === "inferred" ? "（推断）" : "")
-          }
-        />
-      </PanelSectionRow>
-
-      {layer?.outdated ? (
-        <PanelSectionRow>
-          <div style={{ fontSize: 12, color: "#d94126" }}>
-            层版本低于插件要求的最低版 {layer?.min_version}，请先安装 / 修复 lsfg-vk
-          </div>
-        </PanelSectionRow>
-      ) : null}
-
-      <PanelSectionRow>
-        <div style={{ display: "flex", gap: 8 }}>
-          <Focusable
-            onActivate={() => refresh()}
-            style={{
-              flex: 1,
-              padding: "6px 0",
-              textAlign: "center",
-              borderRadius: 2,
-              background: "rgba(255,255,255,0.08)",
-              fontSize: 12,
-            }}
-          >
-            {loading ? "刷新中…" : "重新检测"}
-          </Focusable>
-          <Focusable
-            onActivate={() => (installing ? null : doInstall())}
-            style={{
-              flex: 1,
-              padding: "6px 0",
-              textAlign: "center",
-              borderRadius: 2,
-              background: installing ? "rgba(255,255,255,0.04)" : "rgba(89,191,64,0.25)",
-              fontSize: 12,
-              opacity: installing ? 0.6 : 1,
-            }}
-          >
-            {installing ? "安装中…" : "安装 / 修复 lsfg-vk"}
-          </Focusable>
-        </div>
-      </PanelSectionRow>
-
-      {log.length ? (
-        <PanelSectionRow>
-          <div
-            style={{
-              fontSize: 10,
-              lineHeight: "14px",
-              fontFamily: "monospace",
-              opacity: 0.75,
-              whiteSpace: "pre-wrap",
-              maxHeight: 120,
-              overflowY: "auto",
-            }}
-          >
-            {log.join("\n")}
-          </div>
-        </PanelSectionRow>
-      ) : null}
-
-      {hints.length ? (
-        <PanelSectionRow>
-          <div style={{ fontSize: 10, opacity: 0.6, lineHeight: "14px" }}>
-            {hints.slice(0, 4).map((h, i) => (
-              <div key={i}>· {h}</div>
-            ))}
-          </div>
-        </PanelSectionRow>
-      ) : null}
-
-      {cfg?.found ? (
-        <PanelSectionRow>
-          <div style={{ fontSize: 10, opacity: 0.5 }}>
-            官方配置文件：{cfg.profiles} 个 profile
-          </div>
-        </PanelSectionRow>
-      ) : null}
-
-      <PanelSectionRow>
-        <div
-          onClick={() => setShowRaw(!showRaw)}
-          style={{ fontSize: 10, opacity: 0.45, cursor: "pointer" }}
-        >
-          {showRaw ? "收起 healthcheck 原始输出" : "查看 healthcheck 原始输出"}
-        </div>
-        {showRaw ? (
-          <div
-            style={{
-              fontSize: 10,
-              fontFamily: "monospace",
-              whiteSpace: "pre-wrap",
-              opacity: 0.6,
-              maxHeight: 140,
-              overflowY: "auto",
-            }}
-          >
-            {status?.health_raw || "（空）"}
-          </div>
-        ) : null}
-      </PanelSectionRow>
-    </PanelSection>
-  );
+function insertToken(s: string, token: string): string {
+  const base = stripToken(s, token);
+  const i = base.indexOf("%command%");
+  if (i < 0) return base ? `${base} ${token} %command%` : `${token} %command%`;
+  const head = base.slice(0, i).trim();
+  return `${head ? head + " " : ""}${token} ${base.slice(i)}`;
 }
 
-/** 一组参数控件（插帧 / 倍率 / flow / 锁帧）。前端只做“脏值”聚合，保存交给上层 */
-function ConfigEditor({
-  value,
-  onChange,
-  showLockHint = true,
-}: {
-  value: GameConfig;
-  onChange: (patch: Partial<GameConfig>) => void;
-  showLockHint?: boolean;
-}) {
+/* ------------------------------------------------------------------ 小部件 */
+
+/* 三条参数：整个面板同一时刻只出现一套 */
+
+function CfgRows({ cfg, onPatch, disabled }: { cfg: GameCfg; onPatch: (p: Partial<GameCfg>) => void; disabled?: boolean }) {
   return (
     <>
       <PanelSectionRow>
         <ToggleField
           label="插帧"
-          description="关掉则层不加载（DISABLE_LSFGVK=1），开了才按下面的倍率生成"
-          checked={!!value.enabled}
-          onChange={(v: boolean) => onChange({ enabled: v })}
+          checked={cfg.enabled}
+          disabled={disabled}
+          onChange={(v: boolean) => onPatch({ enabled: v })}
         />
       </PanelSectionRow>
 
       <PanelSectionRow>
-        <SliderField
-          label={`倍率 ×${value.multiplier}`}
-          description="×1 = 层在但不插帧（对比用）"
-          min={1}
-          max={5}
-          step={1}
-          value={value.multiplier}
-          showValue={false}
-          onChange={(v: number) => onChange({ multiplier: v })}
-        />
+        <Field label="倍率" childrenLayout="below">
+          <div style={{ display: "flex", gap: 6, opacity: disabled ? 0.45 : 1 }}>
+            {[1, 2, 3, 4, 5].map((m) => {
+              const active = cfg.multiplier === m;
+              return (
+                <Focusable
+                  key={m}
+                  style={{ flex: 1 }}
+                  onActivate={() => {
+                    if (disabled) return;
+                    onPatch({ enabled: true, multiplier: m });
+                  }}
+                >
+                  <div
+                    onClick={() => {
+                      if (disabled) return;
+                      onPatch({ enabled: true, multiplier: m });
+                    }}
+                    style={{
+                      textAlign: "center",
+                      padding: "6px 0",
+                      borderRadius: 6,
+                      fontSize: "0.9em",
+                      cursor: disabled ? "default" : "pointer",
+                      background: active ? "rgba(26,159,255,0.30)" : "rgba(255,255,255,0.07)",
+                      border: active
+                        ? "1px solid rgba(26,159,255,0.85)"
+                        : "1px solid rgba(255,255,255,0.12)",
+                    }}
+                  >
+                    x{m}
+                  </div>
+                </Focusable>
+              );
+            })}
+          </div>
+        </Field>
       </PanelSectionRow>
 
       <PanelSectionRow>
         <SliderField
-          label={`Flow ${value.flow.toFixed(2)}`}
-          description="插帧 flow scale：越低越快、越高越稳"
+          label="Flow"
+          value={cfg.flow}
           min={0.25}
           max={1}
           step={0.05}
-          value={value.flow}
-          showValue={false}
-          onChange={(v: number) => onChange({ flow: Number(v.toFixed(2)) })}
+          showValue
+          disabled={disabled}
+          onChange={(v: number) => onPatch({ flow: v })}
         />
       </PanelSectionRow>
 
       <PanelSectionRow>
         <SliderField
-          label={value.lock_fps > 0 ? `锁帧 ${value.lock_fps} FPS` : "锁帧 不限"}
-          description={
-            showLockHint
-              ? "锁的是游戏自己的真实帧率（DXVK / VKD3D 帧率上限），插帧后的总帧 = 它 × 倍率；改了要重进游戏"
-              : undefined
-          }
+          label="锁帧"
+          value={cfg.lock_fps}
           min={0}
-          max={240}
-          step={10}
-          value={value.lock_fps}
-          showValue={false}
-          onChange={(v: number) => onChange({ lock_fps: v })}
+          max={120}
+          step={1}
+          showValue
+          disabled={disabled}
+          onChange={(v: number) => onPatch({ lock_fps: v })}
         />
       </PanelSectionRow>
+
     </>
   );
 }
 
-/** 配置区：下拉选「默认」或某个已保存的游戏配置，同一时刻只渲染一套参数 */
-function ConfigSection() {
-  const currentAppId = useSteamAppId();
-  const currentName = useAppName(currentAppId);
+function Hint({ children, color = DIM }: { children: React.ReactNode; color?: string }) {
+  return (
+    <PanelSectionRow>
+      <Field childrenLayout="below">
+        <div style={{ fontSize: "0.72em", color }}>{children}</div>
+      </Field>
+    </PanelSectionRow>
+  );
+}
 
-  const [store, setStore] = useState<{ default: GameConfig; games: GameItem[] } | null>(null);
-  // 选中的配置项："default" 或 appid 字符串。存在组件外层的 state 里，
-  // 不跟着 store 一起被刷新覆盖，否则每次保存后下拉会自动弹回默认项
-  const [selected, setSelected] = useState<string>("default");
-  const [draft, setDraft] = useState<GameConfig | null>(null);
-  const [nameDraft, setNameDraft] = useState<string>("");
-  // 参数控件重挂载用：换配置 / 保存成功后变一次，让 slider 的本地状态跟着新值走
-  const [ctrKey, setCtrKey] = useState(0);
-  const [busy, setBusy] = useState(false);
+/* ------------------------------------------------------- 参数编辑（一套） */
 
-  const listAll = async () => {
-    const res = await call<[], { ok: boolean; default?: GameConfig; games?: GameItem[] }>(
-      "list_game_configs"
-    );
-    if (res?.ok) {
-      setStore({ default: res.default || DEFAULT_CFG, games: res.games || [] });
-      return { default: res.default || DEFAULT_CFG, games: res.games || [] };
-    }
-    return null;
-  };
+/* 「配置」下拉枚举所有已存在的配置（默认 + 每个存过的游戏），选中谁就编辑谁；
+   当前游戏没独立配置时，给一个「为当前游戏保存配置」把它从默认里摘出来。 */
+function EditSection({ onChanged }: { onChanged: () => void }) {
+  const running = (Router as any).MainRunningApp as { appid?: number; display_name?: string } | null;
+  const appid = running?.appid;
+  const gameName = running?.display_name || (appid ? `appid ${appid}` : "");
+  const runKey = appid ? String(appid) : "";
 
-  const pick = (key: string, data?: { default: GameConfig; games: GameItem[] }) => {
-    const src = data || store;
-    if (!src) return;
-    setSelected(key);
-    const game = src.games.find((g) => String(g.appid) === key);
-    setDraft({ ...(game || src.default) });
-    setNameDraft(game?.name || "");
-    setCtrKey((k) => k + 1);
-  };
+  const [target, setTarget] = useState("default");
+  const [token, setToken] = useState<string | null>(null);
+  const [lo, setLo] = useState<string | null>(null);
+  const [isShortcut, setIsShortcut] = useState(false);
+  const [defaultCfg, setDefaultCfg] = useState<GameCfg>(FALLBACK);
+  const [games, setGames] = useState<GameItem[]>([]);
+  const [explicit, setExplicit] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [ready, setReady] = useState(false);
+  const timer = useRef<any>(null);
 
   useEffect(() => {
-    (async () => {
-      const data = await listAll();
-      if (data) pick("default", data);
-    })();
+    getLauncher()
+      .then((r) => {
+        if (r?.ok && r.token) setToken(r.token);
+        else setErr(r?.error || "启动器不可用");
+      })
+      .catch((e: any) => setErr(String(e?.message || e)));
   }, []);
 
-  const games = store?.games || [];
-  const selectedGame = useMemo(
-    () => games.find((g) => String(g.appid) === selected) || null,
-    [games, selected]
-  );
+  const loadConfigs = () =>
+    listGameConfigs()
+      .then((r) => {
+        if (!r?.ok) return;
+        setGames(r.games || []);
+        if (r.default) setDefaultCfg(r.default);
+      })
+      .catch(() => {});
 
-  const labelOf = (g: GameItem) => `${g.name || "App " + g.appid}（${g.appid}）`;
+  // 切换游戏时：重选下拉项（有独立配置就选它，否则选默认）
+  useEffect(() => {
+    setReady(false);
+    setGames([]);
+    setLo(null);
+    setExplicit(false);
+    Promise.all([
+      listGameConfigs().catch(() => null),
+      appid ? getGameConfig(appid).catch(() => null) : Promise.resolve(null),
+    ]).then(([list, own]) => {
+      const listGames: GameItem[] = (list && list.ok && list.games) || [];
+      const def = (list && list.default) || (own && own.default) || FALLBACK;
+      setGames(listGames);
+      setDefaultCfg(def);
+      setExplicit(!!(own && own.ok && own.explicit));
 
-  const save = async () => {
-    if (!draft || busy) return;
-    setBusy(true);
-    try {
-      if (selected === "default") {
-        const res = await call<[GameConfig], { ok: boolean; config?: GameConfig; error?: string }>(
-          "set_default_config",
-          draft
-        );
-        if (!res?.ok) {
-          toaster.toast({ title: "LTFG-VK", body: "保存失败：" + (res?.error || "未知错误") });
-          return;
-        }
+      // 选中项：同一游戏内沿用上次选择（面板重建也不回弹），否则按命中规则
+      let want =
+        stickyFor === runKey && stickyTarget ? stickyTarget : own && own.explicit ? runKey : "default";
+      if (want !== "default" && !listGames.some((g) => String(g.appid) === want)) want = "default";
+      stickyFor = runKey;
+      stickyTarget = want;
+      setTarget(want);
+      setReady(true);
+    });
+
+    const apps = steamApps();
+    if (typeof apps?.RegisterForAppDetails !== "function") return;
+    const reg = apps.RegisterForAppDetails(appid, (d: any) => {
+      const sc = typeof d?.strShortcutExe === "string";
+      const v = sc ? d?.strShortcutLaunchOptions : d?.strLaunchOptions;
+      if (typeof v !== "string") return;
+      setIsShortcut(sc);
+      setLo(v);
+    });
+    return () => reg?.unregister?.();
+  }, [appid]);
+
+  const pick = (v: string) => {
+    stickyFor = runKey;
+    stickyTarget = v;
+    setTarget(v);
+  };
+
+  const writeOptions = (next: string) => {
+    const apps = steamApps();
+    const setter = isShortcut ? apps?.SetShortcutLaunchOptions : apps?.SetAppLaunchOptions;
+    if (typeof setter !== "function") {
+      setErr("当前 Steam 不允许改启动项");
+      return;
+    }
+    setLo(next);
+    setter.call(apps, appid, next);
+  };
+
+  const save = (patch: Partial<GameCfg>) => {
+    const isRunGame = !!runKey && target === runKey;
+    const run = () => {
+      if (target === "default") {
+        setDefaultConfig(patch)
+          .then((r) => {
+            if (r?.ok && r.config) setDefaultCfg(r.config);
+            onChanged();
+          })
+          .catch((e: any) => setErr(String(e?.message || e)));
       } else {
-        const res = await call<
-          [number, GameConfig, string],
-          { ok: boolean; config?: GameConfig; error?: string }
-        >("set_game_config", Number(selected), draft, nameDraft);
-        if (!res?.ok) {
-          toaster.toast({ title: "LTFG-VK", body: "保存失败：" + (res?.error || "未知错误") });
-          return;
+        const known = games.find((g) => String(g.appid) === target);
+        const name = isRunGame ? gameName : known?.name || `appid ${target}`;
+        setGameConfig(Number(target), patch, name)
+          .then((r) => {
+            if (r?.ok) {
+              setExplicit(!!r.explicit);
+              if (r.default) setDefaultCfg(r.default);
+              loadConfigs();
+              onChanged();
+            } else if (r?.error) setErr(r.error);
+          })
+          .catch((e: any) => setErr(String(e?.message || e)));
+      }
+    };
+
+    // 本地先变，滑块才跟手
+    if (target === "default") {
+      setDefaultCfg((prev) => ({ ...prev, ...patch }));
+    } else {
+      setGames((prev) => prev.map((g) => (String(g.appid) === target ? { ...g, ...patch } : g)));
+    }
+    if (isRunGame && patch.enabled && token && lo !== null && !hasToken(lo, token)) {
+      writeOptions(insertToken(lo, token));
+    }
+
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(run, 220);
+  };
+
+  /* 把当前游戏从默认里摘出来：以现在生效的默认值为底建一份独立配置 */
+  const fork = () => {
+    if (!appid) return;
+    setGameConfig(appid, { ...defaultCfg }, gameName)
+      .then((r) => {
+        if (r?.ok) {
+          setExplicit(true);
+          pick(runKey);
+          loadConfigs();
+          onChanged();
         }
-      }
-      const data = await listAll();
-      if (data) pick(selected, data);
-      toaster.toast({ title: "LTFG-VK", body: "已保存" });
-    } finally {
-      setBusy(false);
-    }
+      })
+      .catch(() => {});
   };
 
-  const forkForGame = async () => {
-    if (!currentAppId || !store || busy) return;
-    setBusy(true);
-    try {
-      const base = draft || store.default;
-      const res = await call<
-        [number, GameConfig, string],
-        { ok: boolean; config?: GameConfig; error?: string }
-      >("set_game_config", currentAppId, base, currentName || "");
-      if (!res?.ok) {
-        toaster.toast({ title: "LTFG-VK", body: "保存失败：" + (res?.error || "未知错误") });
-        return;
-      }
-      const data = await listAll();
-      if (data) pick(String(currentAppId), data);
-      toaster.toast({ title: "LTFG-VK", body: "已为当前游戏保存独立配置" });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const added = !!token && lo !== null && hasToken(lo, token);
+  const isRunGame = !!runKey && target === runKey;
+  const editing =
+    target === "default" ? defaultCfg : games.find((g) => String(g.appid) === target) || defaultCfg;
+  const disabled = isRunGame && !added;
+  const noGame = !appid;
+  const selName =
+    (isRunGame ? gameName : games.find((g) => String(g.appid) === target)?.name) || `appid ${target}`;
 
-  const removeSelected = async () => {
-    if (selected === "default" || busy) return;
-    setBusy(true);
-    try {
-      await call<[number], unknown>("delete_game_config", Number(selected));
-      const data = await listAll();
-      if (data) pick("default", data);
-      toaster.toast({ title: "LTFG-VK", body: "已删除该游戏配置，回到默认" });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const items: ReactNode[] = [
-    <DropdownItem key="default" onClick={() => pick("default")}>
-      {"默认（所有未单独配置的游戏）"}
-    </DropdownItem>,
-    ...games.map((g) => (
-      <DropdownItem key={g.appid} onClick={() => pick(String(g.appid))}>
-        {labelOf(g)}
-      </DropdownItem>
-    )),
+  // 下拉枚举：默认 + 所有存过的游戏
+  const options = [
+    { data: "default", label: "默认（未单独配置的游戏）" },
+    ...games.map((g) => ({
+      data: String(g.appid),
+      label: g.name || `appid ${g.appid}`,
+    })),
   ];
 
-  const selectedLabel =
-    selected === "default"
-      ? "默认（所有未单独配置的游戏）"
-      : selectedGame
-      ? labelOf(selectedGame)
-      : "App " + selected;
+  if (!ready) {
+    return (
+      <PanelSection title={noGame ? "配置" : gameName}>
+        <Hint>读取中…</Hint>
+      </PanelSection>
+    );
+  }
 
   return (
-    <PanelSection title="参数配置">
-      <PanelSectionRow>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-          <span style={{ opacity: 0.7 }}>配置</span>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <DropdownItem>{selectedLabel}</DropdownItem>
-          </div>
-        </div>
-        {/* 下拉的展开靠点进去的 DropdownItem 自身；这里把可选项渲染成列表，
-            保证手柄也能逐个选中（和 MAKO 一样用 Focusable 包一层） */}
-        <Focusable style={{ display: "flex", flexDirection: "column" }}>{items}</Focusable>
-      </PanelSectionRow>
-
-      <PanelSectionRow>
-        <div style={{ fontSize: 10, opacity: 0.55, lineHeight: "14px" }}>
-          当前游戏：{currentAppId ? (currentName ? currentName + "（" : "App ") + currentAppId + "）" : "未检测到（在游戏里打开本面板即可）"}
-        </div>
-      </PanelSectionRow>
-
-      {draft ? (
-        <ConfigEditor
-          key={ctrKey}
-          value={draft}
-          onChange={(patch) => setDraft((d) => (d ? { ...d, ...patch } : d))}
-        />
-      ) : null}
-
-      {selected !== "default" ? (
+    <PanelSection title={noGame ? "配置" : gameName}>
+      {noGame ? null : (
         <PanelSectionRow>
-          <div style={{ fontSize: 10, opacity: 0.55 }}>
-            <span style={{ opacity: 0.7 }}>名称</span>
-            <input
-              value={nameDraft}
-              onChange={(e) => setNameDraft(e.target.value)}
-              placeholder="给这份配置起个名字（可空）"
-              style={{
-                width: "100%",
-                marginTop: 4,
-                padding: "4px 6px",
-                fontSize: 12,
-                borderRadius: 2,
-                border: "1px solid rgba(255,255,255,0.15)",
-                background: "rgba(0,0,0,0.25)",
-                color: "inherit",
-              }}
-            />
-          </div>
-        </PanelSectionRow>
-      ) : null}
-
-      <PanelSectionRow>
-        <Focusable
-          onActivate={() => save()}
-          style={{
-            padding: "6px 0",
-            textAlign: "center",
-            borderRadius: 2,
-            background: busy ? "rgba(255,255,255,0.04)" : "rgba(89,191,64,0.25)",
-            fontSize: 12,
-            opacity: busy ? 0.6 : 1,
-          }}
-        >
-          {busy ? "处理中…" : "保存"}
-        </Focusable>
-      </PanelSectionRow>
-
-      <PanelSectionRow>
-        <div style={{ fontSize: 10, opacity: 0.55 }}>
-          倍率 / Flow 运行中即时生效 · 插帧开关和锁帧要重进游戏
-        </div>
-      </PanelSectionRow>
-
-      <PanelSectionRow>
-        <Focusable
-          onActivate={() => forkForGame()}
-          style={{
-            padding: "6px 0",
-            textAlign: "center",
-            borderRadius: 2,
-            background: "rgba(255,255,255,0.08)",
-            fontSize: 12,
-            opacity: currentAppId && !busy ? 1 : 0.5,
-          }}
-        >
-          {currentAppId
-            ? "为当前游戏保存配置" + (currentName ? "（" + currentName + "）" : "（" + currentAppId + "）")
-            : "为当前游戏保存配置（未检测到游戏）"}
-        </Focusable>
-      </PanelSectionRow>
-
-      {selected !== "default" ? (
-        <PanelSectionRow>
-          <Focusable
-            onActivate={() => removeSelected()}
-            style={{
-              padding: "6px 0",
-              textAlign: "center",
-              borderRadius: 2,
-              background: "rgba(217,65,38,0.22)",
-              fontSize: 12,
-              opacity: busy ? 0.6 : 1,
+          <ButtonItem
+            layout="below"
+            onClick={() => {
+              if (!token || lo === null) return;
+              writeOptions(added ? stripToken(lo, token) : insertToken(lo, token));
             }}
+            disabled={!token || lo === null}
           >
-            {"删除这份配置（回到默认）"}
-          </Focusable>
+            <div style={{ fontWeight: 600 }}>
+              {added ? "已接管启动项 · 点此还原" : "添加启动项到本游戏"}
+            </div>
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+
+      <PanelSectionRow>
+        <Field label="配置" childrenLayout="below">
+          <Dropdown
+            rgOptions={options}
+            selectedOption={target}
+            onChange={(o) => pick(String(o.data))}
+          />
+        </Field>
+      </PanelSectionRow>
+
+      <CfgRows key={target} cfg={editing} onPatch={(p) => save(p)} disabled={disabled} />
+
+      <Hint color={target === "default" ? DIM : isRunGame ? (explicit ? GREEN : AMBER) : AMBER}>
+        {target === "default"
+          ? "改的是所有没单独配置的游戏"
+          : isRunGame
+            ? explicit
+              ? "本游戏独立配置"
+              : "跟随默认"
+            : "正在改这份游戏的独立配置（当前没在跑它）"}
+      </Hint>
+
+      {noGame ? (
+        <Hint>没游戏在跑 · 改动只保存，等该游戏下次启动生效</Hint>
+      ) : disabled ? (
+        <Hint color={AMBER}>没接管启动项 → 插件对本游戏不做任何事，先点上面按钮</Hint>
+      ) : (
+        <Hint>倍率 / Flow 运行中即时生效 · 插帧开关和锁帧要重进游戏</Hint>
+      )}
+
+      {!noGame && !explicit ? (
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={fork}>
+            为当前游戏保存配置（脱离默认）
+          </ButtonItem>
         </PanelSectionRow>
       ) : null}
+
+      <PanelSectionRow>
+        <ButtonItem
+          layout="below"
+          disabled={target === "default"}
+          onClick={() => {
+            if (target === "default") return;
+            deleteGameConfig(Number(target))
+              .then(() => {
+                const wasRunGame = !!runKey && target === runKey;
+                pick("default");
+                if (wasRunGame) setExplicit(false);
+                loadConfigs();
+                onChanged();
+              })
+              .catch((e: any) => setErr(String(e?.message || e)));
+          }}
+        >
+          {target === "default" ? "默认配置不可删除" : `删除「${selName}」的配置`}
+        </ButtonItem>
+      </PanelSectionRow>
+
+      {err ? <Hint color={RED}>{err}</Hint> : null}
     </PanelSection>
   );
 }
 
-function Content() {
-  const appId = useSteamAppId();
-  const appName = useAppName(appId);
-  const opt = useLaunchOptions(appId);
+/* -------------------------------------------------------------------- 依赖 */
+
+function DepsSection() {
+  const [status, setStatus] = useState<Status | null>(null);
+  const [busy, setBusy] = useState(false);
+  /* 安装是慢操作又可能被版本下限拦下来，结果必须留在面板上，不能只丢进后端日志 */
+  const [instLog, setInstLog] = useState<string[]>([]);
+  const [instErr, setInstErr] = useState<string | null>(null);
+
+  const refresh = () =>
+    getStatus()
+      .then(setStatus)
+      .catch(() => {});
+
+  useEffect(() => {
+    refresh();
+  }, []);
+
+  const install = async () => {
+    setBusy(true);
+    setInstErr(null);
+    setInstLog([]);
+    try {
+      const r = await installLsfg();
+      setInstLog(r?.log || []);
+      if (!r?.ok) setInstErr(r?.error || "未知错误（详情见插件日志）");
+    } catch (e: any) {
+      setInstErr(String(e?.message || e));
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  };
+
+  const chip = (name: string, comp?: Comp) => {
+    const ok = !!comp?.found;
+    // 推断出来的版本不给绿勾待遇：显示成琥珀色 + 「（推断）」，免得把推测当确认
+    const inferred = ok && comp?.version_source === "inferred";
+    return (
+      <span key={name} style={{ marginRight: 10, color: ok ? (inferred ? AMBER : GREEN) : RED }}>
+        {name}
+        {ok && comp?.version ? (
+          <span style={{ color: DIM }}> {String(comp.version).replace("Steam build ", "b")}</span>
+        ) : null}
+        {inferred ? <span style={{ color: DIM }}>（推断）</span> : null}
+        {ok && !comp?.version ? <span style={{ color: DIM }}> 版本未知</span> : null}
+        {ok ? " ✓" : " ✗"}
+      </span>
+    );
+  };
 
   return (
-    <>
-      <PanelSection title="本游戏">
-        <PanelSectionRow>
-          <div style={{ fontSize: 11, opacity: 0.7, marginBottom: 4 }}>
-            当前游戏：{appId ? ((appName || "App ") + "（" + appId + "）") : "未在游戏内（可先只管默认配置）"}
+    <PanelSection title="依赖">
+      <PanelSectionRow>
+        <Field childrenLayout="below">
+          <div style={{ fontSize: "0.8em" }}>
+            {status?.ok ? (
+              <>
+                {chip("小黄鸭", status.lossless)}
+                {chip("层", status.layer)}
+                {chip("UI", status.ui)}
+              </>
+            ) : (
+              <span style={{ color: DIM }}>检测中…</span>
+            )}
           </div>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <Focusable
-            onActivate={() => opt.toggle()}
-            style={{
-              padding: "6px 0",
-              textAlign: "center",
-              borderRadius: 2,
-              background: opt.enabled ? "rgba(217,65,38,0.22)" : "rgba(89,191,64,0.25)",
-              fontSize: 12,
-              opacity: appId && !opt.busy ? 1 : 0.5,
-            }}
-          >
-            {opt.busy
-              ? "处理中…"
-              : opt.enabled
-              ? "移除本游戏的启动项（恢复原样）"
-              : "添加启动项到本游戏"}
-          </Focusable>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <div style={{ fontSize: 10, opacity: 0.5, lineHeight: "14px" }}>
-            写入的是整行 {RUNNER_TOKEN}；不加这一步插件不会插手这个游戏
-          </div>
-        </PanelSectionRow>
-      </PanelSection>
+          {status?.hints && status.hints.length > 0 ? (
+            <div style={{ fontSize: "0.7em", color: AMBER, marginTop: 4 }}>· {status.hints[0]}</div>
+          ) : null}
+        </Field>
+      </PanelSectionRow>
 
-      <ConfigSection />
-      <StatusBlock />
+      <PanelSectionRow>
+        <ButtonItem layout="below" onClick={install} disabled={busy}>
+          {busy ? "安装中…" : "安装 / 修复 lsfg-vk"}
+        </ButtonItem>
+      </PanelSectionRow>
+
+      {instErr || instLog.length > 0 ? (
+        <PanelSectionRow>
+          <Field childrenLayout="below">
+            <div
+              style={{
+                fontSize: "0.7em",
+                lineHeight: 1.35,
+                maxHeight: 170,
+                overflowY: "auto",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+                color: instErr ? RED : DIM,
+              }}
+            >
+              {instErr ? `安装失败：${instErr}\n` : null}
+              {instLog.join("\n")}
+            </div>
+          </Field>
+        </PanelSectionRow>
+      ) : null}
+
+      <PanelSectionRow>
+        <ButtonItem layout="below" onClick={refresh} disabled={busy}>
+          刷新
+        </ButtonItem>
+      </PanelSectionRow>
+    </PanelSection>
+  );
+}
+
+function Root() {
+  const [, setRev] = useState(0);
+  const bump = () => setRev((v) => v + 1);
+  return (
+    <>
+      <EditSection onChanged={bump} />
+      <DepsSection />
     </>
   );
 }
 
-export default definePlugin(() => {
-  return {
-    name: "LTFG-VK",
-    title: <div className={staticClasses.Title}>LTFG-VK</div>,
-    content: <Content />,
-    icon: <FaGamepad />,
-    onDismount() {},
-  };
-});
+// Decky 入口是 definePlugin 返回的描述对象（title / content / icon / onDismount），与 AreUOK、CheatDeck 一致
+export default definePlugin((_serverApi: any) => ({
+  title: <div className={staticClasses.Title}>LTFG-VK</div>,
+  content: <Root />,
+  icon: <div style={{ fontSize: "18px", lineHeight: 1 }}>⚡</div>,
+  onDismount() {},
+}));
