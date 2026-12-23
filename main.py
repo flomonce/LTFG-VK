@@ -25,6 +25,11 @@ import decky  # type: ignore
 BUILD_INDEX = "https://builds.lsfg-vk.dev/"
 LOSSLESS_APPID = "993090"
 
+# 本插件依赖的最低 lsfg-vk 版本（层 / CLI / UI 同包同版本）。
+# 2.1.0 是本机实测可用、且我们生成的 profile 格式（version = 2 + [[profile]]）所依赖的版本；
+# 低于它的安装一律中止、绝不降级，装完发现低于它则回滚到原版本。
+MIN_LSFG_VERSION = "2.1.0"
+
 USER_HOME = getattr(decky, "DECKY_USER_HOME", None) or "/home/rog"
 LOCAL_PREFIX = os.path.join(USER_HOME, ".local")
 BIN_DIR = os.path.join(LOCAL_PREFIX, "bin")
@@ -112,6 +117,25 @@ logger = decky.logger
 _cache = {"t": 0.0, "health": None}
 # UI 版本也缓存：读一次二进制要 16MB，按 (mtime, size) 失效
 _ui_cache = {"key": None, "version": None}
+
+
+def _ver_tuple(v):
+    """'2.1.0' / 'v2.1' / '2.1.0-1' → (2, 1, 0)，解析不出返回 None"""
+    if not isinstance(v, str):
+        return None
+    m = re.match(r"^[vV]?(\d+(?:\.\d+)*)", v.strip())
+    if not m:
+        return None
+    parts = [int(x) for x in m.group(1).split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def _below_min(version):
+    """version 是否低于 MIN_LSFG_VERSION；版本未知（None）不算低，交给后续校验"""
+    a, b = _ver_tuple(version), _ver_tuple(MIN_LSFG_VERSION)
+    return bool(a and b and a < b)
 
 
 def _run(cmd, timeout=20, env=None):
@@ -282,6 +306,8 @@ def _layer_status():
         "cli_version": health.get("cli_version"),
         "detail": detail,
         "issues": health.get("issues", []),
+        "min_version": MIN_LSFG_VERSION,
+        "outdated": _below_min(health.get("layer_version")),
     }
 
 
@@ -610,13 +636,21 @@ def _hud_visible():
 
 def _status_payload():
     health = _health()
+    layer = _layer_status()
+    hints = list(health.get("hints", []))
+    if layer.get("outdated"):
+        hints.insert(
+            0,
+            "lsfg-vk %s 低于插件要求的最低版 %s，请升级后再用（不会自动降级）"
+            % (layer.get("version") or "未知", MIN_LSFG_VERSION),
+        )
     return {
         "ok": True,
         "lossless": _lossless_status(),
-        "layer": _layer_status(),
+        "layer": layer,
         "ui": _ui_status(),
         "config": _conf_summary(),
-        "hints": health.get("hints", []),
+        "hints": hints,
         "health_ok": health.get("ok", False),
         "health_raw": (health.get("raw") or "")[-600:],
     }
@@ -628,14 +662,55 @@ def _launcher_payload():
     return {"ok": True, "path": path, "token": path}
 
 
+def _backup_files(paths):
+    """覆盖前把即将被改写的文件复制到临时目录，供失败回滚"""
+    bak = tempfile.mkdtemp(prefix="lsfg-backup-")
+    saved = []
+    for p in paths:
+        if os.path.exists(p):
+            dst = os.path.join(bak, "%02d-%s" % (len(saved), os.path.basename(p)))
+            try:
+                shutil.copy2(p, dst)
+                saved.append((p, dst))
+                continue
+            except OSError as e:
+                logger.warning("backup %s failed: %s" % (p, e))
+                shutil.rmtree(bak, ignore_errors=True)
+                raise
+        saved.append((p, None))
+    return bak, saved
+
+
+def _restore_files(saved):
+    """按备份回滚；原本不存在的文件直接删掉"""
+    for p, dst in saved:
+        try:
+            if dst is None:
+                if os.path.exists(p):
+                    os.remove(p)
+            elif os.path.exists(dst):
+                shutil.copy2(dst, p)
+        except OSError as e:
+            logger.warning("restore %s failed: %s" % (p, e))
+
+
 def _install_payload():
-    """下载官方最新 release 并解到 ~/.local（层 + CLI + UI 同一个包）"""
+    """下载官方最新 release 并解到 ~/.local（层 + CLI + UI 同一个包）
+
+    版本下限：MIN_LSFG_VERSION 以下的包一律不装（构建站给的低版本直接中止），
+    装完发现实际版本低于下限则用安装前的备份回滚，不留一个更旧的层在系统里。
+    """
     log = []
     tmpdir = None
     try:
         rel = _latest_release()
         url = urljoin(BUILD_INDEX, rel["file"])
         log.append("目标包: %s（%s）" % (rel["file"], rel.get("version") or "未知版本"))
+        if _below_min(rel.get("version")):
+            raise RuntimeError(
+                "构建站最新版 %s 低于插件要求的最低版 %s，已中止安装（不降级）"
+                % (rel["version"], MIN_LSFG_VERSION)
+            )
 
         tmpdir = tempfile.mkdtemp(prefix="lsfg-install-")
         tar_path = os.path.join(tmpdir, os.path.basename(rel["file"]))
@@ -650,25 +725,41 @@ def _install_payload():
         log.append("下载完成: %.1f KB" % (os.path.getsize(tar_path) / 1024.0))
 
         st_home = os.stat(USER_HOME)
-        written = _extract_release(tar_path, LOCAL_PREFIX, st_home.st_uid, st_home.st_gid)
-        log.append("已解压 %d 项到 %s" % (len(written), LOCAL_PREFIX))
+        bak, saved = _backup_files([CLI, UI, LAYER_SO, LAYER_JSON])
+        try:
+            written = _extract_release(tar_path, LOCAL_PREFIX, st_home.st_uid, st_home.st_gid)
+            log.append("已解压 %d 项到 %s" % (len(written), LOCAL_PREFIX))
 
-        _cache["health"] = None
-        _cache["t"] = 0
-        _ui_cache["key"] = None
-        _ui_cache["version"] = None
+            _cache["health"] = None
+            _cache["t"] = 0
+            _ui_cache["key"] = None
+            _ui_cache["version"] = None
 
-        st = _layer_status()
-        ui = _ui_status()
-        log.append(
-            "安装后检测: 层=%s UI=%s CLI=%s"
-            % (
-                st.get("version") or "?",
-                "已装 %s" % (ui.get("version") or "?") if ui.get("found") else "缺失",
-                st.get("cli_version") or "?",
+            st = _layer_status()
+            ui = _ui_status()
+            installed = st.get("version")
+            if _below_min(installed):
+                _restore_files(saved)
+                _cache["health"] = None
+                _cache["t"] = 0
+                _ui_cache["key"] = None
+                _ui_cache["version"] = None
+                raise RuntimeError(
+                    "安装后层版本 %s 低于最低要求 %s，已回滚到原版本"
+                    % (installed or "未知", MIN_LSFG_VERSION)
+                )
+            log.append(
+                "安装后检测: 层=%s UI=%s CLI=%s（下限 %s）"
+                % (
+                    installed or "?",
+                    "已装 %s" % (ui.get("version") or "?") if ui.get("found") else "缺失",
+                    st.get("cli_version") or "?",
+                    MIN_LSFG_VERSION,
+                )
             )
-        )
-        return {"ok": True, "log": log, "version": rel.get("version"), "status": st, "ui": ui}
+            return {"ok": True, "log": log, "version": rel.get("version"), "status": st, "ui": ui}
+        finally:
+            shutil.rmtree(bak, ignore_errors=True)
     except Exception as e:
         logger.exception("install_lsfg failed")
         log.append("失败: %s" % e)
