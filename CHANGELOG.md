@@ -2,6 +2,30 @@
 
 本文件记录 LTFG-VK 的对外改动。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号按语义化版本。
 
+## [1.0.3] - 2026-12-24
+
+### 面板会说人话了：安装结果不再被吞、启动器读写分离、UI 版本不再冒充
+
+- **修复：安装失败被静默吞掉**
+  - 现象：点「安装 / 修复 lsfg-vk」后按钮从“安装中…”变回原样，面板上没有任何变化。1.0.2 加了版本下限之后更糟——被下限拦下来的安装等于完全无声。
+  - 原因：前端 `install()` 只有一句 `await installLsfg()`，把后端返回的 `{ok, log, error}` 整个丢掉，失败时唯一的痕迹是后端日志。
+  - 改动：捕获返回值。成功时把逐条进度（目标包、下载量、解压项数、安装后各组件版本）显示在按钮下方；`ok=false` 时用红字显示「安装失败：原因」，并保留已产生的日志。
+  - 验证：`pnpm run build` 通过，`tsc --noEmit` 无错。
+
+- **修复：打开面板就重写 `lsfg.toml`，触发层 reload**
+  - 现象：每开一次 QAM 面板，层就 reload 一遍全部 profile；游戏正在跑的时候撞上编译着色器会掉帧。
+  - 原因：`_launcher_payload()` 第一句是无条件 `_write_layer_conf()`，而前端挂载面板时就会调 `get_launcher`。更麻烦的是 `_load_store()` 一旦抛异常（例如 `games.json` 里被写进脏值），`get_launcher` 返回 `token: null`，前端据此把整个面板置灰。
+  - 改动：`get_launcher` 只在层配置**不存在**时补一份默认的；`_write_layer_conf()` 增加“内容相同就不写”，并且 `store` 读不出来时宁可不动文件——不用默认值把用户的每游戏配置覆盖掉；`get_launcher` 出错时若启动器文件已存在，仍返回令牌并附 `warning`，不再让面板整体失效。
+  - 验证：连续 3 次 `_launcher_payload()`，`lsfg.toml` 的 mtime / inode / 内容全部不变；删掉文件后会被补回且含 default profile；`games.json` 写入 `multiplier: "abc"` 后仍返回令牌且原配置未被覆盖；真正改配置时新 profile 正常写入。
+
+- **修复：UI 版本靠猜，还可能冒充成确认过的版本**
+  - 现象：面板显示 `UI 2.1.0 ✓`，但那个 2.1.0 可能只是“层是 2.1.0，UI 应该一样”的推测。
+  - 原因：`_ui_version()` 从二进制里匹配版本字面量失败时，直接回退返回层版本，前端无从分辨真假。
+  - 改动：`_ui_version()` 改为返回 `{version, source}`，`source` 区分 `binary`（真读到的）与 `inferred`（推断的）；`ui` 状态里新增 `version_source`。前端对推断值显示琥珀色 + 「（推断）」，完全读不到时显示「版本未知」，不再给绿勾。匹配正放宽到允许空格与对齐用的 NUL（实测排布为 `Running lsfg-vk-ui version \x002.1.0\x00`）。
+  - 验证：真实 `~/.local/bin/lsfg-vk-ui` 判为 `2.1.0 / binary`；伪造一个不含版本字面量的二进制判为 `inferred`；UI 缺失时为 `None`。
+
+- **说明**：锁帧（`DXVK_FRAME_RATE` / `VKD3D_FRAME_RATE`）按设计就是锁**真实渲染帧**（插帧前的基帧），输出帧 = 基帧 × 倍率，本次未改动其语义；前端滑块 120 与后端 240 的上限不一致仍留在待办里。
+
 ## [1.0.2] - 2026-12-24
 
 ### 锁定 lsfg-vk 版本下限 2.1.0，不再接受更低版本
@@ -45,9 +69,9 @@
 
 按优先级排列，均来自同一轮代码审查，尚未修改。
 
-- **P1** `get_launcher` 内部调用 `_write_layer_conf()`：打开面板就重写 `lsfg.toml`，触发层的 inotify 重载，游戏中可能掉帧。读写应分离，只有配置真的变化才写。
-- **P1** 安装结果日志被丢弃：前端 `install()` 忽略 `install_lsfg` 返回的 `log` / `error`，失败时用户只看到按钮从“安装中…”变回原样，没有原因。
-- **P1** UI 版本靠二进制里的字符串字面量猜（`Running lsfg-vk-ui version\0`），匹配失败时静默回退成层版本，面板仍显示 `UI x.y.z ✓`，状态可能失真。
+- **P1**（**1.0.3 已修**）`get_launcher` 内部调用 `_write_layer_conf()`：打开面板就重写 `lsfg.toml`，触发层的 inotify 重载，游戏中可能掉帧。读写应分离，只有配置真的变化才写。
+- **P1**（**1.0.3 已修**）安装结果日志被丢弃：前端 `install()` 忽略 `install_lsfg` 返回的 `log` / `error`，失败时用户只看到按钮从“安装中…”变回原样，没有原因。
+- **P1**（**1.0.3 已修**）UI 版本靠二进制里的字符串字面量猜（`Running lsfg-vk-ui version\0`），匹配失败时静默回退成层版本，面板仍显示 `UI x.y.z ✓`，状态可能失真。
 - **P2** `_health()` 把 healthcheck 输出里任何 `- ` 开头的行当作残留文件路径，输出格式一变就误报。
 - **P2** `_conf_summary()` 读的是 `~/.config/lsfg-vk/conf.toml`，与插件实际使用的 `lsfg.toml` 不是同一份，且前端不展示，属死代码 + 误导。
 - **P2** runner 无条件 `export MANGOHUD=1`：只要接管游戏就强制加载 MangoHud 层（`no_display=1` 只隐藏不卸载），应跟 HUD 开关或独立配置挂钩。
