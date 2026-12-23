@@ -39,7 +39,6 @@ CLI = os.path.join(BIN_DIR, "lsfg-vk-cli")
 UI = os.path.join(BIN_DIR, "lsfg-vk-ui")
 LAYER_SO = os.path.join(LIB_DIR, "liblsfg-vk-layer.so")
 LAYER_JSON = os.path.join(LAYER_DIR, "VkLayer_LSFGVK_frame_generation.json")
-CONF = os.path.join(USER_HOME, ".config", "lsfg-vk", "conf.toml")
 
 # 每游戏配置 + 启动器（照 MAKO 的模型：启动项里只放一个我们自己的包装器，参数不进启动项）
 # 每游戏配置放在插件自己的设置目录里（Decky 分给本插件的 settings），不散落在 ~/.config
@@ -338,32 +337,6 @@ def _ui_status():
     }
 
 
-def _conf_summary():
-    if not os.path.exists(CONF):
-        return {"found": False, "profiles": 0, "names": []}
-    try:
-        try:
-            import tomllib
-
-            with open(CONF, "rb") as f:
-                data = tomllib.load(f)
-            profs = data.get("profile") or data.get("profiles") or []
-            names = [str(p.get("name") or "未命名") for p in profs]
-            if names:
-                return {"found": True, "profiles": len(names), "names": names[:12]}
-        except Exception:
-            pass
-        with open(CONF, "r", encoding="utf-8", errors="replace") as f:
-            txt = f.read()
-        names = [
-            bytes(n, "utf-8").decode("unicode_escape") if "\\u" in n else n
-            for n in re.findall(r'^\s*name\s*=\s*"([^"]*)"', txt, re.M)
-        ]
-        return {"found": True, "profiles": len(names), "names": names[:12]}
-    except Exception:
-        return {"found": False, "profiles": 0, "names": []}
-
-
 def _latest_release():
     req = urllib.request.Request(BUILD_INDEX, headers={"User-Agent": "lsfg-manager/0.1"})
     with urllib.request.urlopen(req, timeout=20) as r:
@@ -530,14 +503,30 @@ def _save_json(path, data):
     _chown_user(MGR_DIR)
 
 
+def _intish(v):
+    """整数取值：'144'、144.9、'144.9' 都收，交给 _num 兜底异常"""
+    return int(float(v))
+
+
+def _num(v, cast, lo, hi, dflt):
+    """脏值容错：转不成数就退回默认值，绝不抛异常。
+
+    games.json 是给人手改也可能的文件，以前 _norm_entry 直接 int()/float() 硬转，
+    一个 "abc"、一个 null、一个对象就能让它抛，整份配置读不出来。"""
+    try:
+        return max(lo, min(hi, cast(v)))
+    except (TypeError, ValueError, OverflowError):
+        return dflt
+
+
 def _norm_entry(raw):
     """一条配置（默认或某游戏）：插帧开关 / 倍率 / flow / 锁基础帧"""
     g = raw if isinstance(raw, dict) else {}
     out = {
         "enabled": bool(g.get("enabled")),
-        "multiplier": max(1, min(5, int(g.get("multiplier") or 1))),
-        "flow": min(1.0, max(0.25, float(g.get("flow") or 0.8))),
-        "lock_fps": max(0, min(240, int(g.get("lock_fps") or 0))),
+        "multiplier": _num(g.get("multiplier") or 1, _intish, 1, 5, 1),
+        "flow": _num(g.get("flow") or 0.8, float, 0.25, 1.0, 0.8),
+        "lock_fps": _num(g.get("lock_fps") or 0, _intish, 0, 240, 0),
     }
     name = g.get("name")
     if isinstance(name, str) and name.strip():
@@ -560,8 +549,13 @@ def _load_store():
     }
     if isinstance(games, dict):
         for k, v in games.items():
-            if isinstance(v, dict) and v:
+            if not isinstance(v, dict) or not v:
+                continue
+            try:
                 store["games"][str(k)] = _norm_entry(v)
+            except Exception:
+                # 单条坏数据只丢这一条，不能连累其它游戏和 default
+                logger.exception("skip bad game config %r" % (k,))
     return store
 
 
@@ -571,8 +565,8 @@ def _save_store(store):
 
 
 def _layer_profile(name, cfg):
-    mult = max(1, min(5, int(cfg.get("multiplier") or 1)))
-    flow = min(1.0, max(0.25, float(cfg.get("flow") or 0.8)))
+    mult = _num(cfg.get("multiplier") or 1, _intish, 1, 5, 1)
+    flow = _num(cfg.get("flow") or 0.8, float, 0.25, 1.0, 0.8)
     return "\n".join(
         [
             "[[profile]]",
@@ -645,7 +639,6 @@ def _status_payload():
         "lossless": _lossless_status(),
         "layer": layer,
         "ui": _ui_status(),
-        "config": _conf_summary(),
         "hints": hints,
         "health_ok": health.get("ok", False),
         "health_raw": (health.get("raw") or "")[-600:],
@@ -899,23 +892,3 @@ class Plugin:
     async def install_lsfg(cls):
         """下载官方最新 release 并解到 ~/.local；下载/解压都是同步阻塞活，丢线程"""
         return await asyncio.to_thread(_install_payload)
-
-    @classmethod
-    async def open_ui(cls):
-        """以登录用户身份拉起官方 UI 面板（后端是 root，必须降权）"""
-        try:
-            if not os.path.exists(UI):
-                return {"ok": False, "error": "UI 未安装"}
-            env_cmd = [
-                "sudo",
-                "-u",
-                os.path.basename(USER_HOME),
-                "env",
-                "DISPLAY=%s" % os.environ.get("DISPLAY", ":0"),
-                "XAUTHORITY=%s/.Xauthority" % USER_HOME,
-                UI,
-            ]
-            subprocess.Popen(env_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return {"ok": True}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
