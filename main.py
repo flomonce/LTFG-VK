@@ -211,39 +211,46 @@ def _health():
 
 
 def _ui_version():
-    """UI 没有 --version 子命令。
+    """UI 版本探测，返回 {'version': str|None, 'source': 'binary'|'inferred'|None}。
 
-    以前是离屏起一个 Qt 进程抓首行 'Running lsfg-vk-ui version x.y.z'，实测要挂住
-    好几秒（Qt 起不来就等到超时），面板打开时就卡在这里。现在直接读二进制里紧跟在
-    该字符串后面的版本字面量（'Running lsfg-vk-ui version \\0' + 'x.y.z\\0'），毫秒级。
-    读一次 16MB，所以结果按 (mtime, size) 缓存，别每次开面板都重读。
+    UI 没有 --version 子命令。以前是离屏起一个 Qt 进程抓首行 'Running lsfg-vk-ui
+    version x.y.z'，实测要挂住好几秒（Qt 起不来就等到超时），面板打开时就卡在这里。
+    现在直接读二进制里紧跟在那个字符串后面的版本字面量，毫秒级。读一次 16MB，所以
+    结果按 (mtime, size) 缓存，别每次开面板都重读。
+
+    匹配不到时不再把层版本当 UI 版本静默返回（那会让面板显示一个"确认过"的假版本），
+    而是标成 source='inferred'，前端据此显示「（推断）」。
     """
+    empty = {"version": None, "source": None}
     if not os.path.exists(UI):
-        return None
+        return dict(empty)
     try:
         st = os.stat(UI)
     except OSError:
-        return None
+        return dict(empty)
     key = (st.st_mtime_ns, st.st_size)
-    if _ui_cache["key"] == key:
-        return _ui_cache["version"]
-    ver = None
+    if _ui_cache["key"] == key and _ui_cache["version"]:
+        return dict(_ui_cache["version"])
+    info = dict(empty)
     try:
         with open(UI, "rb") as f:
             blob = f.read(16 * 1024 * 1024)
+        # 实测排布是 'Running lsfg-vk-ui version \x002.1.0\x00'：中间可能夹空格/对齐补的 NUL
         m = re.search(
-            rb"Running lsfg-vk-ui version\s*\x00\s*([0-9][0-9A-Za-z.\-+]*)", blob
+            rb"Running lsfg-vk-ui version[\s\x00]*([0-9][0-9A-Za-z.\-+]*)", blob
         )
         if m:
-            ver = m.group(1).decode("utf-8", "replace")
+            info = {"version": m.group(1).decode("utf-8", "replace"), "source": "binary"}
     except Exception as e:
         logger.warning("read ui version from binary failed: %s" % e)
-    # 退路：UI 与层同包发布，版本一致
-    if ver is None:
-        ver = _health().get("layer_version")
+    if info["version"] is None:
+        # 退路：UI 与层同包发布，版本应当一致——但这是推断，不是读到的
+        layer_ver = _health().get("layer_version")
+        if layer_ver:
+            info = {"version": layer_ver, "source": "inferred"}
     _ui_cache["key"] = key
-    _ui_cache["version"] = ver
-    return ver
+    _ui_cache["version"] = dict(info)
+    return info
 
 
 def _lossless_status():
@@ -313,12 +320,25 @@ def _layer_status():
 
 def _ui_status():
     present = os.path.exists(UI)
-    ver = _ui_version() if present else None
+    info = _ui_version() if present else {"version": None, "source": None}
+    ver = info.get("version")
+    src = info.get("source")
+    if not present:
+        detail = ["lsfg-vk-ui 缺失"]
+    elif src == "binary":
+        detail = ["lsfg-vk-ui 已就位，版本 %s（读自二进制）" % ver]
+    elif src == "inferred":
+        detail = [
+            "lsfg-vk-ui 已就位；版本 %s 是按「与层同包发布」推出来的，没从二进制读到" % ver
+        ]
+    else:
+        detail = ["lsfg-vk-ui 已就位，版本未知"]
     return {
         "found": present,
         "version": ver,
+        "version_source": src,
         "path": UI,
-        "detail": ["lsfg-vk-ui %s" % ("已就位" if present else "缺失")],
+        "detail": detail,
     }
 
 
@@ -598,15 +618,36 @@ def _layer_profile(name, cfg):
     )
 
 
-def _write_layer_conf():
-    """把 default + 每游戏配置写成层自己的 profile 文件。
-    原地改写（不换 inode），因为层用 inotify 盯着这个文件，改了它当场 reload。"""
-    store = _load_store()
+def _layer_conf_text(store):
     blocks = ["version = 2", "", "[global]", 'log_level = "info"', ""]
     blocks.append(_layer_profile(PROFILE_PREFIX + "default", store["default"]))
     for appid, cfg in sorted(store["games"].items()):
         blocks.append(_layer_profile(PROFILE_PREFIX + str(appid), cfg))
-    text = "\n".join(blocks)
+    return "\n".join(blocks)
+
+
+def _write_layer_conf(store=None):
+    """把 default + 每游戏配置写成层自己的 profile 文件。
+
+    两层保护：
+    1. 内容没变就不写——层用 inotify 盯着这个文件，任何一次无谓重写都会让它 reload
+       全部 profile，游戏正在跑的时候正好撞上编译着色器就会掉帧。
+    2. store 读不出来时（比如 games.json 里被写进脏值）宁可不动这个文件，也不要用
+       默认值把它覆盖掉，否则用户的每游戏配置会被悄悄抹平。
+    原地改写（不换 inode），因为层是按路径盯的。"""
+    try:
+        if store is None:
+            store = _load_store()
+        text = _layer_conf_text(store)
+    except Exception:
+        logger.exception("build layer conf failed, keep existing file")
+        return LAYER_CONF
+    try:
+        with open(LAYER_CONF, "r", encoding="utf-8") as f:
+            if f.read() == text:
+                return LAYER_CONF
+    except Exception:
+        pass
     os.makedirs(MGR_DIR, exist_ok=True)
     try:
         with open(LAYER_CONF, "w", encoding="utf-8") as f:
@@ -657,7 +698,19 @@ def _status_payload():
 
 
 def _launcher_payload():
-    _write_layer_conf()
+    """只保证启动器文件在，并把要写进启动项的令牌返回。
+
+    这里以前无条件调 _write_layer_conf()，于是每开一次 QAM 面板就重写一次 lsfg.toml、
+    让层 reload 一遍 profile；而且 _load_store() 一抛异常整个 get_launcher 就失败，
+    前端拿到 token=null 会把面板全灰掉。现在：
+    - 只在层配置**还不存在**时补一份默认的（内容相同则 _write_layer_conf 自己不写）；
+    - 任何一步出错都只记日志，不影响令牌返回。
+    """
+    try:
+        if not os.path.exists(LAYER_CONF):
+            _write_layer_conf()
+    except Exception:
+        logger.exception("ensure layer conf failed (启动器照常可用)")
     path = _ensure_runner()
     return {"ok": True, "path": path, "token": path}
 
@@ -794,6 +847,14 @@ class Plugin:
             return await asyncio.to_thread(_launcher_payload)
         except Exception as e:
             logger.exception("ensure runner failed")
+            # 启动器文件已经在了就别把整个面板搞灰：令牌还是那个路径，配置区照常能用
+            if os.path.exists(RUNNER):
+                return {
+                    "ok": True,
+                    "path": RUNNER,
+                    "token": RUNNER,
+                    "warning": "启动器已存在，但本次检查失败：%s" % e,
+                }
             return {"ok": False, "error": str(e), "path": None, "token": None}
 
     @classmethod
