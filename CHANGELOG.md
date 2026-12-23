@@ -2,6 +2,22 @@
 
 本文件记录 LTFG-VK 的对外改动。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号按语义化版本。
 
+## [1.0.5] - 2026-12-24
+
+### HUD 整块撤掉：不再和 Steam 抢这份活
+
+- **现象**：1.0.3 及以前，启动器只要接管了游戏就注入 `MANGOHUD=1` + `MANGOHUD_CONFIGFILE=<插件配置>`，屏幕上等于多出一套 HUD；本意只是"Steam 自带的叠加层偶尔进游戏起不来时，有个替补"。
+- **试过的两条路，都没成立**：
+  - 按游戏分档 + 自动判定（`steam` / `auto` / `plugin` / `off` + 启动器决策探针 + 每配置一份 `mangohud-<key>.conf`）。`auto` 依赖"Steam 是否给游戏进程设了 `MANGOHUD`""`mangoapp` 是否可见"，两个信号都不可靠，结构也过重，已回退。
+  - 单个「拉起 HUD」按钮调 `mangohudctl set no_display 0/1`。实测对本机运行中的 MangoHud 实例**无效**：可见状态 `set no_display 1` 不消失、隐藏状态 `set no_display 0` 不出现，配置里补 `control=mangohud` 也一样。同时 `mangohudctl` 只有参数写错才返回非 0，成功与"没送到"都是 0，插件无法识别失败——留着就是点了没反应还不报错的按钮。
+- **现在**：
+  - 启动器只注入 lsfg-vk / 锁帧相关变量，**不再碰 `MANGOHUD`**；HUD 完全由 Steam 的 mangoapp + MangoHud 负责。
+  - 后端删除 `set_hud`、`mangohud.conf` 的写入与读取、`_hud_visible`、`get_game_config` / `list_game_configs` 里的 `hud` 字段，启动器模板不再需要 `MGR_DIR` 参数；老设置目录迁移列表里也去掉了 `mangohud.conf`。
+  - 面板删除 HUD 区块与按钮，`games.json` 里残留的 `hud` 字段会在下次保存时自然消失。
+  - 设置目录里已存在的 `mangohud.conf` 不再被读写；想继续用那套样式可以手动放到 `~/.config/MangoHud/`。
+- **验证**：桩环境下启动器输出只剩 `LSFGVK_CONFIG` / `LSFGVK_PROFILE` / `DXVK_FRAME_RATE` / `VKD3D_FRAME_RATE`（无 `MANGOHUD`）；`get_game_config`、`list_game_configs` 不再返回 `hud`；`Plugin.set_hud` 已移除；`python3 -m py_compile`、`tsc --noEmit`、`pnpm run build` 均通过。
+- **版本说明**：`1.0.4` 只在开发机上装过、没有发布（就是上面那条"档位 + 按钮"的路线），因此这里直接跳到 `1.0.5`。
+
 ## [1.0.3] - 2026-12-24
 
 ### 面板会说人话了：安装结果不再被吞、启动器读写分离、UI 版本不再冒充
