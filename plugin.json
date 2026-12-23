@@ -5,7 +5,7 @@
     "root"
   ],
   "api_version": 1,
-  "version": "1.0.3",
+  "version": "1.0.5",
   "publish": {
     "tags": [
       "framegen",
@@ -14,6 +14,6 @@
       "steamos",
       "bazzite"
     ],
-    "description": "Lightweight Technology Frame Generation for Vulkan —— 在 Decky QAM 里管理 lsfg-vk 插帧：依赖检测安装、按游戏配置、倍率/Flow 运行中热切换、锁帧与 MangoHud HUD。"
+    "description": "Lightweight Technology Frame Generation for Vulkan —— 在 Decky QAM 里管理 lsfg-vk 插帧：依赖检测安装、按游戏配置、倍率/Flow 运行中热切换、按游戏锁帧。"
   }
 }

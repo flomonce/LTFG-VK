@@ -13,7 +13,6 @@
 - **运行中热切换倍率 / Flow**：改完立即生效（靠层自己的 inotify 配置热载），不用重开游戏
 - **x1 = 加载层但不插帧**：层照常注入、`multiplier = 1` 不生成新帧，方便对比与排障
 - **锁帧**：按游戏设置 `DXVK_FRAME_RATE` / `VKD3D_FRAME_RATE`
-- **MangoHud HUD 手动拉起**：面板一个按钮即时显示 / 收起，不需要重启游戏
 
 ## 环境要求
 
@@ -63,7 +62,6 @@ sudo ./install.sh       # 默认装到 ~/homebrew/plugins/LTFG-VK 并重启 plug
 | 改动 | 是否需要重开游戏 |
 |---|---|
 | 倍率、Flow | 否，立即热载 |
-| HUD 显隐 | 否，MangoHud 热载配置 |
 | 插帧开 / 关 | 是（启动时的环境变量） |
 | 锁帧 | 是（`DXVK_FRAME_RATE` 在进程启动时读取） |
 
@@ -77,7 +75,6 @@ SteamAppId → 命中该游戏的独立配置，没有就用 default
   enabled=true             → export LSFGVK_CONFIG=<插件生成的 lsfg.toml>
                              export LSFGVK_PROFILE=lsfgm-<appid|default>
   lock_fps>0               → export DXVK_FRAME_RATE / VKD3D_FRAME_RATE
-  始终                     → export MANGOHUD=1 MANGOHUD_CONFIGFILE=<插件生成的 mangohud.conf>
 exec "$@"
 ```
 
@@ -85,7 +82,7 @@ exec "$@"
 
 - 倍率 / Flow **不能**用 `LSFGVK_MULTIPLIER` 之类环境变量做热切换：profile 命中时环境变量会被配置文件里的值覆盖。所以参数写进插件自己生成的 `lsfg.toml` 里的 profile，靠 `LSFGVK_PROFILE` 选中，层用 inotify 监听该文件，改动即重载。
 - `multiplier = 1` 是合法的（层只拒绝 `< 1`），效果就是「层加载、不建生成管线」——这才是真正的 x1。
-- HUD 的显隐不用动 Steam 的性能叠加开关：MangoHud 会热载 `MANGOHUD_CONFIGFILE`，把 `no_display` 从 1 改成 0，运行中的游戏立刻出现 HUD。
+- HUD 不归这个插件管：Steam 的性能叠加层（mangoapp）自己有一套，插件不再注入 `MANGOHUD`，避免屏幕上出现第二套 HUD。试过用 `mangohudctl` 从面板拉起一份备份 HUD，实测对本机运行中的实例无效（命令返回 0 但不生效），所以整块撤掉了。
 
 ## 配置文件
 
@@ -94,8 +91,7 @@ exec "$@"
 ```
 ~/homebrew/settings/LTFG-VK/
 ├── games.json      # {"version":2,"default":{...},"games":{"<appid>":{...}}}
-├── lsfg.toml       # 给 lsfg-vk 层用的 profile（插件自动生成）
-└── mangohud.conf   # HUD 配置（no_display 控制显隐）
+└── lsfg.toml       # 给 lsfg-vk 层用的 profile（插件自动生成）
 ```
 
 从 0.x（旧名 `LSFGManager`）升级时，插件会自动把老设置目录里的上述文件搬过来。
@@ -104,7 +100,7 @@ exec "$@"
 
 ```
 LTFG-VK/
-├── main.py            # 后端：状态检测、安装、配置存储、启动器 / profile / HUD 生成
+├── main.py            # 后端：状态检测、安装、配置存储、启动器 / profile 生成
 ├── src/index.tsx      # 前端：QAM 面板
 ├── dist/index.js      # 构建产物（不入库，pnpm run build 生成）
 ├── plugin.json        # Decky 插件元信息
