@@ -1,6 +1,6 @@
 {
   "name": "ltfg-vk",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "LTFG-VK (Lightweight Technology Frame Generation for Vulkan) - Decky QAM panel for lsfg-vk frame generation",
   "type": "module",
   "scripts": {

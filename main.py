@@ -13,10 +13,12 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import urljoin
 
@@ -200,6 +202,12 @@ def _health():
             info["issues"].append(
                 "CLI 与层版本不一致（%s / %s）" % (info["cli_version"], info["layer_version"])
             )
+        # 层装了但起不来：最常见的原因是 Lossless Scaling 还在正式分支，没有 lsfg-vk.dll。
+        # 这时层版本读成 (unknown)，面板上只看到一个「层=?」，不说清楚没人知道该去切分支。
+        if "Unable to locate lsfg-vk.dll" in out:
+            info["hints"].append(
+                "lsfg-vk 层起不来：找不到 lsfg-vk.dll。Steam 里把 Lossless Scaling 切到测试分支「lsfg-vk」并更新，再重进游戏"
+            )
     _cache["health"] = info
     _cache["t"] = now
     return info
@@ -269,7 +277,10 @@ def _lossless_status():
     res["detail"].append("Lossless.dll %s" % ("已就位" if has_lossless else "缺失"))
     res["detail"].append(
         "lsfg-vk.dll %s（%s）"
-        % ("已就位" if has_vk else "缺失", "vk 分支" if has_vk else "不是 vk 分支")
+        % (
+            "已就位" if has_vk else "缺失",
+            "vk 分支" if has_vk else "Lossless Scaling 还没在 Steam 里切到测试分支 lsfg-vk",
+        )
     )
 
     if os.path.exists(acf):
@@ -337,9 +348,64 @@ def _ui_status():
     }
 
 
+# ---- HTTPS ----
+# Decky 的插件后端跑在 PyInstaller 冻结的 Python 里，ssl.get_default_verify_paths()
+# 会指到打包目录里并不存在的 CA，于是任何 https 请求都抛
+# CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate（2026-12-24 在
+# Bazzite 上实测到的「修复 lsfg 必然失败」就是这个）。
+# 这里显式挑一个系统 CA 文件来建上下文，挑不到才退回 Python 默认行为。
+CA_CANDIDATES = (
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",  # Fedora / Bazzite / SteamOS
+    "/etc/pki/tls/certs/ca-bundle.crt",  # RHEL 系
+    "/etc/ssl/certs/ca-certificates.crt",  # Debian / Arch
+    "/etc/ssl/cert.pem",  # macOS / 部分发行版
+)
+
+_ssl_ctx = None
+
+
+def _ssl_context():
+    global _ssl_ctx
+    if _ssl_ctx is not None:
+        return _ssl_ctx
+    try:
+        import certifi  # 有就用它，比自己猜路径稳
+
+        _ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        logger.info("using certifi ca bundle")
+        return _ssl_ctx
+    except Exception:
+        pass
+    for p in CA_CANDIDATES:
+        if os.path.exists(p):
+            try:
+                _ssl_ctx = ssl.create_default_context(cafile=p)
+                logger.info("using ca bundle %s" % p)
+                return _ssl_ctx
+            except Exception as e:
+                logger.warning("load ca bundle %s failed: %s" % (p, e))
+    logger.warning("no system ca bundle found, fall back to python default")
+    _ssl_ctx = ssl.create_default_context()
+    return _ssl_ctx
+
+
+def _urlopen(url, timeout):
+    req = urllib.request.Request(url, headers={"User-Agent": "lsfg-manager/0.1"})
+    return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
+
+
+def _explain_error(e):
+    """把常见网络错误翻成人话，面板上直接能看懂"""
+    text = str(e)
+    if "CERTIFICATE_VERIFY_FAILED" in text:
+        return "HTTPS 证书校验失败（当前 Python 找不到系统 CA 证书）：%s" % text
+    if isinstance(e, urllib.error.URLError):
+        return "连不上构建站：%s" % text
+    return text
+
+
 def _latest_release():
-    req = urllib.request.Request(BUILD_INDEX, headers={"User-Agent": "lsfg-manager/0.1"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with _urlopen(BUILD_INDEX, 20) as r:
         html = r.read().decode("utf-8", "replace")
     m = re.search(r'href="([^"]+\.tar\.xz)"[^>]*>[^<]*Latest release \(([^)"]+)\)', html)
     if not m:
@@ -716,8 +782,7 @@ def _install_payload():
         tmpdir = tempfile.mkdtemp(prefix="lsfg-install-")
         tar_path = os.path.join(tmpdir, os.path.basename(rel["file"]))
         log.append("下载中…")
-        req = urllib.request.Request(url, headers={"User-Agent": "lsfg-manager/0.1"})
-        with urllib.request.urlopen(req, timeout=120) as r, open(tar_path, "wb") as f:
+        with _urlopen(url, 120) as r, open(tar_path, "wb") as f:
             while True:
                 chunk = r.read(1 << 16)
                 if not chunk:
@@ -763,8 +828,9 @@ def _install_payload():
             shutil.rmtree(bak, ignore_errors=True)
     except Exception as e:
         logger.exception("install_lsfg failed")
-        log.append("失败: %s" % e)
-        return {"ok": False, "log": log, "error": str(e)}
+        msg = _explain_error(e)
+        log.append("失败: %s" % msg)
+        return {"ok": False, "log": log, "error": msg}
     finally:
         if tmpdir:
             shutil.rmtree(tmpdir, ignore_errors=True)
