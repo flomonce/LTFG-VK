@@ -2,6 +2,21 @@
 
 本文件记录 LTFG-VK 的对外改动。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号按语义化版本。
 
+## [1.0.7] - 2026-12-24
+
+### 新机器上「修复 lsfg-vk」必然失败：没有 CA 证书
+
+- **现象**：在另一台 Bazzite 上新装插件后，点「安装 / 修复 lsfg-vk」每次都失败，面板上只看到「安装失败」，日志里是一串 traceback；同一台机器上用 `curl`、用系统 `python3` 访问 `https://builds.lsfg-vk.dev/` 都是 200。
+- **原因**：Decky 的插件后端跑在 PyInstaller 冻结的 Python 里，`ssl.get_default_verify_paths()` 指到打包目录里并不存在的 CA，于是任何 https 请求都抛 `CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate`。`urllib` 默认走这套，所以插件一联网就死；而系统 `python3` / `curl` 用的是 `/etc/pki/...` 下的真 CA，所以从外面看一切正常。
+- **改动**：新增 `_ssl_context()`：先试 `certifi`，再按顺序探测 `CA_CANDIDATES`（`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`、`/etc/pki/tls/certs/ca-bundle.crt`、`/etc/ssl/certs/ca-certificates.crt`、`/etc/ssl/cert.pem`）取第一个能用的 CA 文件建上下文；`_latest_release()` 与下载统一走新的 `_urlopen()`。新增 `_explain_error()`：证书类错误直接翻成「HTTPS 证书校验失败（当前 Python 找不到系统 CA 证书）」而不是丢一串 traceback 给用户。
+- **验证**：把 `SSL_CERT_FILE` / `SSL_CERT_DIR` 指到不存在的路径来复现冻结环境——不打补丁的代码报 `CERTIFICATE_VERIFY_FAILED`，打补丁后报 `using ca bundle /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` 并成功取到索引；随后在同一环境下真实跑完 `_install_payload()`：下载 611.2 KB、解压 8 项、UI/CLI 均 2.1.0。
+
+### 层起不来说清楚原因
+
+- **现象**：层装好了，但面板里 `层=?`，healthcheck 里只有一句 `Unable to locate lsfg-vk.dll`，看不出下一步该干什么。
+- **原因**：Lossless Scaling 在 Steam 上要切到测试分支 `lsfg-vk` 才会有 `lsfg-vk.dll`；正式分支只有 `Lossless.dll`，层初始化直接失败，版本自然读成 `(unknown)`。
+- **改动**：`_health()` 发现 healthcheck 输出里出现 `Unable to locate lsfg-vk.dll` 时，往提示里加一条「把 Lossless Scaling 切到测试分支 lsfg-vk 并更新，再重进游戏」；`_lossless_status()` 里 `lsfg-vk.dll 缺失` 的注解也改成同一句话，不再是含糊的「不是 vk 分支」。
+
 ## [1.0.6] - 2026-12-24
 
 ### 配置更耐操、写盘更克制、锁帧上限对齐
