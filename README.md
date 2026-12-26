@@ -4,6 +4,12 @@
 
 > LTFG-VK 是本项目的名字，不是又一套插帧实现：真正干活的仍然是 `lsfg-vk` 层和 Lossless Scaling 的 `lsfg` 动态库，本插件负责检测、安装、注入和按游戏管理配置。
 
+## 开发状态（2026-12-26）
+
+1.0.7 之后开发暂停，**当前版本不要当作可用插帧方案**。原因一句话：插件壳（面板 + 启动器 + 按 AppID 注入）本身工作正常，但生成的 profile 缺了 `pacing_mode` / `override_present_mode`，合成帧没有真正铺到屏幕上——HUD 会显示 120FPS、frametime min 0ms，实际画面仍是原本的帧率且不流畅。另外 lsfg-vk 层只认 Lossless Scaling 的 `lsfg-vk` 测试分支，且与 MAKO 插件互斥。
+
+实测证据、修复方案、配置模型与交互约定、验证方法论、开放问题全部整理在 **[ROADMAP.md](ROADMAP.md)**，下次接手从那里开始。
+
 ## 功能
 
 - **依赖体检**：一条命令看清「小黄鸭 / lsfg-vk 层 / lsfg-vk UI」三项是否就位、版本各是多少
@@ -141,6 +147,7 @@ LTFG-VK/
 ├── src/index.tsx      # 前端：QAM 面板
 ├── dist/index.js      # 构建产物（不入库，pnpm run build 生成）
 ├── plugin.json        # Decky 插件元信息
+├── ROADMAP.md         # 实测结论与后续改进方向
 └── install.sh
 ```
 
